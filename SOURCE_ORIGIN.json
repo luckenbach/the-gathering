@@ -1,0 +1,33 @@
+{
+  "sdk_version": "0.1.0",
+  "source_baseline": "Didget V4.0.0 independent mixed-game implementation",
+  "changes_to_core": "SPDX headers and stale comments only; algorithms preserved",
+  "headers": {
+    "SoulDialClient.h": {
+      "original_sha256": "c1d351f5fd355a98c858ed3d11e48b3943759982af7c1fe2f7f6a33689c1e48c",
+      "distributed_sha256": "555dcd563cdeab325908a0b53ab6ea422982bb6dcce9f5a2b04aaed8ed891aa1"
+    },
+    "SoulDialDirected.h": {
+      "original_sha256": "ed6f34aa4c5b68b3d51cf2d2c1cf6ccd87d81be675f486912fee416d8d2e8831",
+      "distributed_sha256": "3ca53f7cc53716ed9066c934d25b547d864310c98a0a1efbb1072441d485f01d"
+    },
+    "SoulDialHost.h": {
+      "original_sha256": "bd61a1b24843640f8edc11f14cd72a94a9fb20dec7348fd50dba549d05a47378",
+      "distributed_sha256": "f32c7803e1a7d801a96d4169905628ee1372ac57be16aa8832a64fb581588fd9"
+    },
+    "SoulDialLease.h": {
+      "original_sha256": "a605e969f8c9ff138a64962a01c07fe0d46eb6f57325f0ee37970b2daeacb8cf",
+      "distributed_sha256": "0fca5356950b9f9ef1e5f60ba801f5b2abbd4561843e37b4c140c10f21bf9c6d"
+    },
+    "SoulDialProtocol.h": {
+      "original_sha256": "779afdc8b01099c558bdba33f13bebecb11217f6b167617026338ff1151fb37b",
+      "distributed_sha256": "0c0c5089307607ba7da154c0070476a3a9c1589ac91cc8a1c2268b8b08fdccd2"
+    },
+    "SoulDialResume.h": {
+      "original_sha256": "30d8919be20fcdcb67c383379b7ad4defa8bcff783cce0d5484965f4a3cc96b5",
+      "distributed_sha256": "dee508710e254a2194e058cf70f2fd8b5a3da4daf27d2ffdbacaf25a2af6663f"
+    }
+  },
+  "project_name": "The Gathering",
+  "descriptor": "Open Life Counter Multiplayer"
+}

@@ -1,0 +1,14 @@
+build/
+.pio/
+.cache/
+*.elf
+*.bin
+*.hex
+*.wasm
+*.o
+*.exe
+*.map
+.DS_Store
+Thumbs.db
+.env*
+*.private.*

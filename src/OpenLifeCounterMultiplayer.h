@@ -1,0 +1,156 @@
+// SPDX-License-Identifier: MIT
+#pragma once
+#include "compat/SoulDialDirected.h"
+#include "compat/SoulDialLease.h"
+#include "compat/SoulDialResume.h"
+
+namespace OpenLifeCounter {
+using Packet = SoulDialProtocol::Packet;
+using Damage = SoulDialProtocol::Directed::Input;
+enum Counter : unsigned { Life=254, Poison=0, Energy=1, Experience=2,
+  Commander=10, WhiteMana=11, BlueMana=12, BlackMana=13, RedMana=14,
+  GreenMana=15, ColorlessMana=16, Storm=20 };
+
+// Single-threaded session controller. Feed received bytes and call tick from
+// your main loop, never from an ESP-NOW callback. The application owns radio,
+// channel selection, persistence, clock and UI. All times are uint32_t millis.
+class Session {
+public:
+  using Send = bool (*)(const uint8_t*, size_t, void*);
+  SoulDialProtocol::Client state;
+  SoulDialProtocol::Host coordinator;
+  SoulDialProtocol::Lease lease;
+  SoulDialProtocol::Directed damage;
+
+  Session(uint32_t deviceId, Send send, void* context=nullptr)
+    : id_(deviceId), send_(send), context_(context) {}
+  bool host(unsigned seats, uint16_t room, int startingLife, bool turns,
+            uint32_t entropy, uint32_t now) {
+    if(active()||!send_||!id_)return false;
+    uint32_t roomId=0xd1d60000u|(entropy&65535);
+    if(roomId==id_)roomId^=0x10000u;
+    if(!coordinator.begin(state,id_,seats,entropy,now,room,startingLife,turns,roomId))return false;
+    lease.start(state,now); resetNames(); return true;
+  }
+  bool join(const Packet& announcement,uint32_t now) {
+    if(active()||!send_||!id_)return false;
+    coordinator={};lease={};damage={};resetNames();
+    return state.join(announcement,id_,now);
+  }
+  bool active()const{return state.phase==SoulDialProtocol::Client::Joining||state.phase==SoulDialProtocol::Client::Joined;}
+  bool isCoordinator()const{return coordinator.running;}
+  bool claim(unsigned seat,uint32_t now){return seat<state.seats&&state.claim(uint8_t(seat),now);}
+  bool start(uint32_t now){return coordinator.running&&coordinator.start(state,now);}
+  bool adjust(unsigned type,int delta,uint32_t now,unsigned reference=255) {
+    if(state.selected<0)return false;
+    return coordinator.running?coordinator.edit(state,state.selected,type,reference,delta,true)
+      :type==Life?state.change(delta,now):state.changeCounterFrom(type,reference,delta,now,true);
+  }
+  bool pass(uint32_t now){return state.canPass()&&(coordinator.running?coordinator.pass(state,now):state.passTurn(now));}
+  bool setTurnTracking(bool enabled,uint32_t now){return state.selected>=0&&(coordinator.running
+    ?coordinator.setTurnPassing(state,enabled,state.selected,now):state.setTurnPassing(enabled,now));}
+  bool setPartner(bool enabled){
+    if(state.selected<0||state.recovering||state.phase!=SoulDialProtocol::Client::Joined)return false;
+    if(coordinator.running)return coordinator.setPartner(state,state.selected,enabled);
+    if(state.count>5)return false;Packet p=state.base(12,8);p.body[0]=state.selected;p.body[1]=enabled?2:1;
+    state.queue(p);state.queue(p);state.commanderCount[state.selected]=p.body[1];state.wantCommanders();return true;
+  }
+  bool attack(unsigned target,const Damage& hit,uint32_t now){return damage.begin(state,coordinator.running?&coordinator:nullptr,target,hit,now);}
+  void labels(const char* player,const char* deck="") {copy(name_,player);copy(deck_,deck);resetNames();}
+  const SoulDialProtocol::Client::Counter* counter(unsigned seat,unsigned type,unsigned reference=255){
+    return coordinator.running?coordinator.counter(state,seat,type,reference):state.counterFor(seat,type,reference);
+  }
+  uint32_t totalTurns()const{
+    if(!state.started||!state.turnEnabled)return 0;
+    const uint32_t n=SoulDialProtocol::Client::tableTurnCount(coordinator.running?coordinator.turnNumber:state.turnNumber,state.activePlayer,state.seats);
+    return n>state.turnOriginSeat?n-state.turnOriginSeat:0;
+  }
+  bool restore(const SoulDialProtocol::ResumeTicket& t,uint32_t now){
+    if(active()||t.self!=id_||!SoulDialProtocol::validResume(t))return false;
+    coordinator={};lease={};damage={};resetNames();
+    if(!state.resume(id_,t.host,t.key,t.stamp,t.term,t.seat,now,t.seats))return false;
+    lease.managed=state.managedRoom=t.managedRoom;return true;
+  }
+  // Caller stores ticket.channel and ticket.mac from its actual radio binding.
+  bool ticket(SoulDialProtocol::ResumeTicket& t)const{
+    if(state.selected<0||!state.started||state.recovering||state.host==id_)return false;
+    t.self=id_;t.host=state.host;t.key=state.key;t.stamp=state.stamp;t.seat=state.selected;t.seats=state.seats;
+    t.mixedRoom=true;t.managedRoom=state.managedRoom;
+    for(unsigned i=0;i<3;++i)t.term[i]=state.context[i];return true;
+  }
+  // Best-effort intentional departure. Call before shutting down the radio.
+  // Persistence policy is the application's responsibility (see integration).
+  void leave(uint32_t now){
+    if(coordinator.running){coordinator.exportState(state);sendLease(2,now);}
+    Packet p=state.base(8);p.body[0]=state.seats;p.body[1]=state.selected>=0?state.selected:0;
+    if(active()){uint8_t b[28];SoulDialProtocol::encode(p,b);for(unsigned i=0;i<3;++i)emit(b,sizeof(b));}
+    coordinator={};lease={};damage={};state={};resetNames();
+  }
+  // Radio adapter must reject a changed MAC for an already-bound sender ID.
+  // A newly observed coordinator lease is trusted only when its source MAC
+  // matches the currently selected coordinator. Checksums are not authentication.
+  bool receive(const uint8_t* bytes,size_t length,uint32_t now,bool trustedCoordinator=false){
+    using namespace SoulDialProtocol;
+    if(length==LeaseFrame::Size){
+      LeaseFrame f;if(!LeaseFrame::decode(bytes,unsigned(length),f))return false;
+      const uint32_t old=lease.coordinator;
+      if(!lease.observe(state,f,now,trustedCoordinator,state.phase==SoulDialProtocol::Client::Joining&&state.managedRoom))return false;
+      if(f.kind==1&&lease.coordinator==f.sender&&lease.generation==f.generation){
+        if(coordinator.running&&lease.coordinator!=id_){coordinator.exportState(state);coordinator={};state.count=state.head=state.tail=0;}
+        state.lastHost=now;state.hostMissing=false;
+        if(old&&old!=lease.coordinator&&state.phase==SoulDialProtocol::Client::Joined&&state.selected>=0){
+          state.continuityReady=state.backupReady();if(damage.active)damage.fail("Coordinator changed. Check totals.",true);
+          state.count=state.head=state.tail=0;state.desiredSeat=state.selected;state.recovering=true;
+          state.lifeReady[state.selected]=false;state.repairAttempts[state.selected]=0;state.joinAt=now;state.retries=0;state.hello(3);
+        }
+      }return true;
+    }
+    Packet p;if(decode(bytes,length,p)!=Result::Ok)return false;
+    if(coordinator.running)return coordinator.receive(state,p,now);
+    const bool accepted=state.receive(p,now);damage.observe(state,p);return accepted;
+  }
+  void tick(uint32_t now){
+    using namespace SoulDialProtocol;
+    if(lease.managed&&state.phase==SoulDialProtocol::Client::Joined&&state.started){
+      if(!coordinator.running&&!state.backupReady()&&uint32_t(now-shadowAt_)>=1800&&state.count<3)
+        if(state.requestState())shadowAt_=now;
+      if(lease.elect(state,now,state.backupReady())&&coordinator.promote(state,now)){
+        if(damage.active)damage.fail("Coordinator changed. Check totals.",true);sendLease(1,now);
+      }
+      if(coordinator.running){lease.lastLease=now;state.lastHost=now;coordinator.exportState(state);
+        if(uint32_t(now-state.lastHello)>=2000&&state.count<7){state.hello();state.lastHello=now;}}
+    }
+    if(lease.managed&&uint32_t(now-lease.lastSend)>=500)sendLease(coordinator.running?1:0,now);
+    if(coordinator.running)coordinator.tick(state,now);else state.tick(now);
+    damage.tick(state,coordinator.running?&coordinator:nullptr,now);
+    if(state.selected>=0){state.wantCommanders();state.wantExtras(now);sendName();}
+    if(state.count&&uint32_t(now-lastSend_)>=20){Packet p;if(state.pop(p)){
+      uint8_t bytes[PacketSize];encode(p,bytes);if(!emit(bytes,sizeof(bytes)))++sendFailures;lastSend_=now;}}
+  }
+  uint32_t sendFailures=0;
+private:
+  uint32_t id_,lastSend_=0,shadowAt_=0;Send send_;void* context_;
+  char name_[16]="Counter",deck_[16]="";unsigned namePart_=0;
+  static void copy(char* out,const char* in){unsigned i=0;if(in)for(;i<15&&in[i];++i)out[i]=in[i];out[i]=0;}
+  void resetNames(){namePart_=0;}
+  bool emit(const uint8_t* b,size_t n){return send_&&send_(b,n,context_);}
+  void sendLease(uint8_t kind,uint32_t now){
+    if(!lease.managed||state.phase!=SoulDialProtocol::Client::Joined||state.selected<0||!state.uuidKnown)return;
+    auto f=lease.frame(state,coordinator.running||state.backupReady(),kind);uint8_t b[SoulDialProtocol::LeaseFrame::Size];
+    f.encode(b);if(!emit(b,sizeof(b)))++sendFailures;lease.lastSend=now;
+  }
+  void sendName(){
+    if(namePart_>=6||state.count>=4)return;
+    const bool deck=namePart_>=3;const unsigned part=namePart_%3;const char* text=deck?deck_:name_;
+    unsigned length=0;while(text[length])++length;
+    if(coordinator.running){
+      for(unsigned i=0;i<16;++i){coordinator.names[state.selected][i]=name_[i];coordinator.decks[state.selected][i]=deck_[i];}
+      coordinator.nameLength[state.selected]=0;coordinator.deckLength[state.selected]=0;
+      while(name_[coordinator.nameLength[state.selected]])++coordinator.nameLength[state.selected];
+      while(deck_[coordinator.deckLength[state.selected]])++coordinator.deckLength[state.selected];
+      coordinator.requestSnapshot();namePart_=6;return;}
+    Packet p=state.base(13,uint8_t((deck?2:1)|(part<<4)));p.body[0]=state.selected;p.body[1]=length;
+    for(unsigned i=0;i<5&&part*5+i<length;++i)p.body[2+i]=text[part*5+i];if(state.queue(p))++namePart_;
+  }
+};
+}

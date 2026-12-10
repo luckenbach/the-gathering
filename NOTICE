@@ -1,0 +1,15 @@
+The Gathering (Open Life Counter Multiplayer) 0.1.0
+
+Independent implementation extracted from the Didget mixed-game compatibility
+core. Copyright 2026 Didget contributors. Distributed under the MIT License.
+
+The SoulDialProtocol namespace and filenames are retained to make the source
+lineage and compatibility boundary clear. Soul Dial compatibility is unofficial.
+Soul Dial and Didget names identify compatibility targets; this license does not
+grant ownership of another party's trademarks or imply endorsement.
+
+No Soul Dial firmware, extracted firmware binaries, credentials, device-specific
+readbacks or raw packet captures are distributed. The compatibility code is an
+independent implementation; documented unknown message types are not a promise
+of support. Espressif's Arduino-ESP32, ESP-IDF and ESP-NOW implementations are
+external dependencies and remain governed by their respective licenses.
