@@ -11,11 +11,24 @@ namespace OpenLifeCounter {
 // The callback only copies bounded frames. All parsing/state runs in poll().
 class EspNowRadio {
 public:
-  struct Lobby {bool used=false;Packet announcement{};uint8_t mac[6]{};uint8_t channel=1;uint32_t seen=0;};
-  Lobby lobbies[8]{};uint32_t drops=0;
-  bool begin(uint8_t channel=1){
+  // announcement is the latest HOST_ANNOUNCE (2) or in-game HEARTBEAT (7).
+  // stamp/term: session stamp and room term from the host's stamped messages.
+  struct Lobby {bool used=false;Packet announcement{};uint8_t mac[6]{};uint8_t channel=1;uint32_t seen=0;
+    uint16_t stamp=0;uint8_t term[3]{};bool inGame()const{return announcement.type==7;}
+    // While hopping, frames from channel 1 are also received (weaker) when
+    // tuned to 2-5. Keep the strongest RSSI per tuned channel; channel = best.
+    int8_t rssi[12]={-128,-128,-128,-128,-128,-128,-128,-128,-128,-128,-128,-128};
+    void heard(uint8_t ch,int8_t level){if(ch<1||ch>11)return;if(level>rssi[ch])rssi[ch]=level;
+      uint8_t best=channel;for(uint8_t c=1;c<=11;++c)if(rssi[c]>rssi[best])best=c;channel=best;}};
+  Lobby lobbies[8]{};uint32_t drops=0,hostMacDrops=0,bindingDrops=0;
+  // false: stay on the current channel while idle (no discovery hopping).
+  // Required while a soft AP serves clients on the same radio.
+  bool hopping=true;
+  // withAp: run ESP-NOW beside a soft AP (WIFI_AP_STA). Start the soft AP on
+  // the same channel first. Channel changes then deauthenticate AP clients.
+  bool begin(uint8_t channel=1,bool withAp=false){
     if(instance_||channel<1||channel>11||WiFi.status()==WL_CONNECTED)return false;
-    if(!WiFi.mode(WIFI_STA))return false;
+    if(!WiFi.mode(withAp?WIFI_AP_STA:WIFI_STA))return false;withAp_=withAp;
     WiFi.setAutoReconnect(false);WiFi.disconnect(false,false);
     if(esp_wifi_set_ps(WIFI_PS_NONE)!=ESP_OK||esp_wifi_set_channel(channel,WIFI_SECOND_CHAN_NONE)!=ESP_OK)return false;
     if(esp_now_init()!=ESP_OK)return false;
@@ -32,7 +45,7 @@ public:
   bool join(Session& s,unsigned index,uint32_t now){
     if(index>=8||!lobbies[index].used||uint32_t(now-lobbies[index].seen)>=15000)return false;
     auto& l=lobbies[index];if(!setChannel(l.channel))return false;
-    if(!s.join(l.announcement,now))return false;memcpy(hostMac_,l.mac,6);clearBindings();return true;
+    if(!s.join(l.announcement,now,l.stamp?l.term:nullptr,l.stamp))return false;memcpy(hostMac_,l.mac,6);clearBindings();return true;
   }
   bool restore(Session& s,const SoulDialProtocol::ResumeTicket& t,uint32_t now){
     if(!SoulDialProtocol::validResume(t)||!setChannel(t.channel)||!s.restore(t,now))return false;
@@ -44,9 +57,12 @@ public:
   void poll(Session& s,uint32_t now){
     Frame f;while(pop(f)){
       if(f.length==28){Packet p;if(SoulDialProtocol::decode(f.bytes,f.length,p)!=SoulDialProtocol::Result::Ok)continue;
-        if(!s.active()&&p.type==2){observeLobby(p,f,now);continue;}
-        if(!checkBinding(p.senderId,f.mac))continue;
-        if(!s.isCoordinator()&&p.senderId==s.state.host&&memcmp(f.mac,hostMac_,6))continue;
+        if(!s.active()){
+          if(SoulDialProtocol::roomBeacon(p))observeLobby(p,f,now);else observeRoomTraffic(p,f,now);
+          continue;
+        }
+        if(!checkBinding(p.senderId,f.mac)){++bindingDrops;continue;}
+        if(!s.isCoordinator()&&p.senderId==s.state.host&&memcmp(f.mac,hostMac_,6)){++hostMacDrops;continue;}
         const bool accepted=s.receive(f.bytes,f.length,now,!memcmp(f.mac,hostMac_,6));
         if(accepted&&(s.state.isPeer(p.senderId)||(s.isCoordinator()&&s.coordinator.admitted(p.senderId))))bind(p.senderId,f.mac);
       }else{
@@ -57,7 +73,9 @@ public:
       }
     }
     for(auto& l:lobbies)if(l.used&&uint32_t(now-l.seen)>=15000)l.used=false;
-    if(!s.active()&&uint32_t(now-hopAt_)>=450){setChannel(channel_>=11?1:channel_+1);hopAt_=now;}
+    // A native in-game host beacons only every ~8 s but sends POWER_TIMING /
+    // PEER_CAPS more often: dwell on a channel with such traffic.
+    if(hopping&&!s.active()&&uint32_t(now-hopAt_)>=450&&int32_t(now-holdUntil_)>=0){setChannel(channel_>=11?1:channel_+1);hopAt_=now;}
     s.tick(now);
   }
   // Host must be on channel 1 before creating a room.
@@ -65,23 +83,28 @@ public:
     if(s.active()||!setChannel(1))return false;clearBindings();memset(hostMac_,0,6);
     return s.host(seats,code,life,turns,esp_random(),now);
   }
+  uint8_t channel()const{return channel_;}
+  // Retune the radio (and a soft AP sharing it). Not while in a session.
+  bool tune(uint8_t ch){return ch>=1&&ch<=11&&setChannel(ch);}
   bool codeSeen(uint16_t code,uint32_t now)const{for(const auto& l:lobbies)if(l.used&&l.announcement.sessionKey==code&&uint32_t(now-l.seen)<15000)return true;return false;}
 private:
-  struct Frame{uint8_t bytes[52],mac[6],length=0,channel=1;};
+  struct Frame{uint8_t bytes[52],mac[6],length=0,channel=1;int8_t rssi=-128;};
   struct Binding{uint32_t id=0;uint8_t mac[6]{};};Binding bindings_[4]{};
-  Frame frames_[24]{};unsigned head_=0,tail_=0,count_=0;uint8_t hostMac_[6]{},channel_=1;uint32_t hopAt_=0;
+  Frame frames_[24]{};unsigned head_=0,tail_=0,count_=0;uint8_t hostMac_[6]{},channel_=1;bool withAp_=false;uint32_t hopAt_=0,holdUntil_=0;
   portMUX_TYPE mux_=portMUX_INITIALIZER_UNLOCKED;
   static EspNowRadio* instance_;
   static void onReceive(const esp_now_recv_info_t* info,const uint8_t* b,int n){
     auto* self=instance_;if(!self||!info||!info->src_addr||!b||(n!=28&&n!=52))return;
     portENTER_CRITICAL(&self->mux_);
     if(self->count_==24){++self->drops;portEXIT_CRITICAL(&self->mux_);return;}
-    auto& f=self->frames_[self->head_];memcpy(f.bytes,b,n);memcpy(f.mac,info->src_addr,6);f.length=n;f.channel=info->rx_ctrl?info->rx_ctrl->channel:1;
+    auto& f=self->frames_[self->head_];memcpy(f.bytes,b,n);memcpy(f.mac,info->src_addr,6);f.length=n;f.channel=self->channel_;/*tuned channel; rx_ctrl->channel reported 2/3 for channel-1 frames*/f.rssi=info->rx_ctrl?int8_t(info->rx_ctrl->rssi):-128;
     self->head_=(self->head_+1)%24;++self->count_;portEXIT_CRITICAL(&self->mux_);
   }
   bool pop(Frame& f){portENTER_CRITICAL(&mux_);if(!count_){portEXIT_CRITICAL(&mux_);return false;}
     f=frames_[tail_];tail_=(tail_+1)%24;--count_;portEXIT_CRITICAL(&mux_);return true;}
-  bool setChannel(uint8_t ch){if(esp_wifi_set_channel(ch,WIFI_SECOND_CHAN_NONE)!=ESP_OK)return false;channel_=ch;return true;}
+  // A soft AP follows the radio channel; its stations must be dropped first.
+  bool setChannel(uint8_t ch){if(ch==channel_)return true;if(withAp_)esp_wifi_deauth_sta(0);
+    if(esp_wifi_set_channel(ch,WIFI_SECOND_CHAN_NONE)!=ESP_OK)return false;channel_=ch;return true;}
   void clearBindings(){for(auto& b:bindings_)b=Binding{};}
   bool checkBinding(uint32_t id,const uint8_t* mac)const{for(const auto& b:bindings_)if(b.id==id)return !memcmp(b.mac,mac,6);return true;}
   void bind(uint32_t id,const uint8_t* mac){for(auto& b:bindings_)if(b.id==id)return;for(auto& b:bindings_)if(!b.id){b.id=id;memcpy(b.mac,mac,6);return;}}
@@ -89,7 +112,17 @@ private:
     if(!SoulDialProtocol::Client::validSeats(p.body[0])||f.channel<1||f.channel>11)return;
     unsigned slot=8;for(unsigned i=0;i<8;++i)if(lobbies[i].used&&lobbies[i].announcement.senderId==p.senderId&&lobbies[i].announcement.sessionKey==p.sessionKey){slot=i;break;}
     if(slot==8)for(unsigned i=0;i<8;++i)if(!lobbies[i].used||uint32_t(now-lobbies[i].seen)>=15000){slot=i;break;}
-    if(slot==8)return;auto& l=lobbies[slot];l.used=true;l.announcement=p;l.channel=f.channel;l.seen=now;memcpy(l.mac,f.mac,6);
+    if(slot==8)return;auto& l=lobbies[slot];
+    if(!l.used||l.announcement.senderId!=p.senderId||l.announcement.sessionKey!=p.sessionKey){l=Lobby{};l.channel=f.channel;}
+    l.used=true;l.announcement=p;l.heard(f.channel,f.rssi);l.seen=now;memcpy(l.mac,f.mac,6);
+  }
+  // Learn the room stamp/term from a listed host's stamped traffic (674f32b9
+  // POWER_TIMING 25 / PEER_CAPS 24) and keep its lobby entry fresh.
+  void observeRoomTraffic(const Packet& p,const Frame& f,uint32_t now){
+    if(!SoulDialProtocol::stampedType(p.type)||!p.sequence||(!p.context[0]&&!p.context[1]&&!p.context[2]))return;
+    for(auto& l:lobbies)if(l.used&&l.announcement.senderId==p.senderId&&l.announcement.sessionKey==p.sessionKey&&!memcmp(l.mac,f.mac,6)){
+      l.stamp=p.sequence;memcpy(l.term,p.context,3);l.heard(f.channel,f.rssi);l.seen=now;return;}
+    if(p.type==24||p.type==25)holdUntil_=now+9000;
   }
 };
 }

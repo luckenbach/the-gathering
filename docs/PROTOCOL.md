@@ -123,6 +123,29 @@ being starved by long snapshots. Resume uses the prior room term/stamp and
 requests authoritative state for the same stable device and seat. Preserve all
 other players' state while repairing one field.
 
+### Soul Dial firmware 674f32b9 rooms
+
+Static analysis of the 674f32b9 S3 application plus synthetic tests; hardware
+interop is still being verified. The envelope is unchanged.
+
+- A native room is in game from creation (room phase 4). The host never sends
+  type 2. It beacons with HEARTBEAT type 7, flags 0x80, about every 8 s: body 0
+  seats, 1 active seat, 2 host-owned mask, 3-4 room state hash, 5 phase (low
+  nibble) with 0x80 when a seat is free. A lobby-phase type 2 carries free
+  seats at 3, live peers at 4, phase/free at 5 and hash low^high at 6. The
+  hash is the same fold as the snapshot completion (`Host::stateHash`).
+- POWER_TIMING type 25 (host, flags = power mode, about 1/s): body 0 timing
+  serial, 2 mode, 3-4 interval ms (1000), 5-6 window ms (60), 7-8 host time
+  modulo interval. A joiner answers with flags 1. Not a room announcement.
+- PEER_CAPS type 24, flags 1, about every 15 s: body 0-1 profile word, 2 bit 0
+  option, 3 = 10, 4 = 1, 5-6 capability bits (native 0x01bf, 0x03bf or 0x07bf).
+  Types 24 and 25 are stamped: sequence = room stamp, context 13-15 = term.
+- Admission: a native host answers a fresh type 3 (zero context) with type 4
+  even mid-game. If its game uses counter types above 15 it first requires
+  the joiner's recorded caps to include 0x100, otherwise it sends type 14 to
+  the joiner with body 7 = 0xf0. A joiner learns stamp/term from the host's
+  type 24/25 and sends its caps before type 3. This library sends caps 0x0101.
+
 ## Optional DGMH coordinator extension, version 1
 
 This is Didget's additional coordination layer, included here for third-party

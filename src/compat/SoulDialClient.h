@@ -25,6 +25,10 @@ struct Client {
   bool managedRoom=false,uuidKnown=false,continuityReady=false;uint8_t roomUuid[16]{},uuidParts=0;
   uint32_t peerSeen[MaxSeats]{},elapsedMs=0,elapsedAt=0;
   bool hostMissing=false;
+  // Native 674f32b9 admission: the room stamp/term heard from the host before
+  // joining, used to send PEER_CAPS that the host will record (stamped type).
+  uint16_t capsStamp=0;uint8_t capsTerm[3]{};bool capsKnown=false;uint32_t capsAt=0;
+  uint8_t rejectReason=0; // Type 14 body7 when a host refused our join.
   uint32_t owner[MaxSeats]{};
   int16_t life[MaxSeats]{};
   struct Counter {int16_t value=0;uint16_t revision=0;uint8_t reference=0;bool known=false;};
@@ -33,11 +37,36 @@ struct Client {
   bool turnRestartPending=false;uint16_t turnRestartRevision=0;uint32_t turnRestartAt=0;uint8_t turnRestartAttempts=0;
   uint8_t turnOriginSeat=0;bool turnEnabled=true,turnSettingPending=false;uint16_t settingIntentRevision=0;bool settingDesired=true;uint32_t settingSentAt=0,settingRetryAt=0;
   char seatNames[MaxSeats][16]{},seatDecks[MaxSeats][28]{};
+  // A label chunk for the seat was received (an empty label counts): one Soul
+  // Dial may own several seats ("quick add"), each with its own label.
+  bool nameHeard[MaxSeats]{};
   uint8_t commanderCount[MaxSeats]={1,1,1,1};
   Counter partnerFrom[MaxSeats][MaxSeats]{};
   int16_t startingLife=40;
   bool known[MaxSeats]{},lifeReady[MaxSeats]{},started=false,claimTimedOut=false;
   uint8_t repairAttempts[MaxSeats]{};
+  // Baselines for other seats (owned or not): poison, extras, commander refs.
+  static constexpr unsigned TableSlots=1+ExtraCount+12;
+  uint8_t tableAttempts[MaxSeats][TableSlots]{};uint32_t tableAskAt=0;uint16_t tableCursor=0;
+  bool tableSlot(unsigned seat,unsigned slot,unsigned& type,unsigned& ref)const{
+    if(slot==0){type=0;ref=255;}else if(slot<=ExtraCount){type=extraType(slot-1);ref=255;if(type==20&&seat)return false;}
+    else{type=10;ref=slot-1-ExtraCount;if(!validReference(seat,10,ref)||(ref>=6&&commanderCount[ref-6]!=2))return false;}
+    return true;
+  }
+  // One read-only find-or-create request (delta 0) per unknown table baseline,
+  // at most 3 tries each, spaced so the host's replies are never starved.
+  bool askTableBaseline(uint32_t now){
+    if(uint32_t(now-tableAskAt)<1000||count>3)return false; // one request; the host's reply sweep covers many
+    const unsigned total=seats*TableSlots;
+    for(unsigned n=0;n<total;++n){
+      const unsigned at=(tableCursor+n)%total,seat=at/TableSlots,slot=at%TableSlots;unsigned type,ref;
+      if(int(seat)==selected||!tableSlot(seat,slot,type,ref))continue;
+      Counter* c=counterFor(seat,type,ref);if(!c||c->known||tableAttempts[seat][slot]>=3)continue;
+      Packet p=base(11,16);p.body[0]=seats;p.body[1]=activePlayer<seats?activePlayer:0;p.body[2]=uint8_t(ref);p.body[3]=uint8_t(type);p.body[4]=uint8_t(seat);
+      if(!queue(p))return false;++tableAttempts[seat][slot];tableAskAt=now;tableCursor=uint16_t((at+1)%total);return true;
+    }
+    return false;
+  }
   uint16_t extraWanted=0;uint8_t extraAttempts[ExtraCount]{};
   uint32_t extraAt[ExtraCount]{},extraResyncAt=0;bool extraResyncPending=false;
   uint16_t commanderWanted=0;uint8_t commanderAttempts[12]{};
@@ -51,10 +80,13 @@ struct Client {
   int8_t selected=-1,claiming=-1;
   uint8_t retries=0,head=0,tail=0,count=0;
   Packet outgoing[8]{};
-  bool canPass()const{return phase==Joined&&started&&!recovering&&selected>=0&&owner[selected]==id&&turnEnabled&&turnKnown&&activePlayer==selected&&!turnPending;}
+  // Own turn, or an unowned (deviceless) seat's turn: Soul Dial tables let any
+  // seated player advance past a seat nobody holds.
+  bool canPass()const{return phase==Joined&&started&&!recovering&&selected>=0&&owner[selected]==id&&turnEnabled&&turnKnown&&activePlayer<seats&&
+    (activePlayer==selected||!owner[activePlayer])&&!turnPending;}
   // One stable intent per observed turn; no elapsed-time cooldown between turns.
   bool passCooling(uint32_t)const{return false;}
-  Packet passIntent(){Packet p=base(11,32);p.body[0]=seats;p.body[1]=selected;put16(p.body+3,1);put16(p.context+3,passIntentRevision);return p;}
+  Packet passIntent(){Packet p=base(11,32);p.body[0]=seats;p.body[1]=activePlayer;put16(p.body+3,1);put16(p.context+3,passIntentRevision);return p;}
   bool passTurn(uint32_t now){
     if(!canPass()||count==8)return false;
     if(hostMissing&&!managedRoom){
@@ -148,11 +180,20 @@ struct Client {
     p.body[1]=seat>=0?seat:0;p.body[2]=seat>=0?1u<<seat:0;
     p.body[3]=1;p.body[5]='D';p.body[6]='i';queue(p);
   }
-  bool join(const Packet& lobby,uint32_t self,uint32_t now){
-    if(lobby.type!=2||!validSeats(lobby.body[0])||!self||self==lobby.senderId)return false;
+  Packet peerCaps(){
+    Packet p=base(24,1);p.body[3]=10;p.body[4]=1;put16(p.body+5,LibraryCaps);
+    if(phase==Joining){p.sequence=capsStamp;for(unsigned i=0;i<3;++i)p.context[i]=capsTerm[i];p.context[3]=p.context[4]=0;}
+    return p;
+  }
+  void sendCaps(uint32_t now){if((phase==Joined||capsKnown)&&queue(peerCaps()))capsAt=now;}
+  // lobby: HOST_ANNOUNCE or in-game HEARTBEAT beacon. term/hostStamp: optional
+  // room term and session stamp heard from that host's stamped messages.
+  bool join(const Packet& lobby,uint32_t self,uint32_t now,const uint8_t* term=nullptr,uint16_t hostStamp=0){
+    if(!roomBeacon(lobby)||!validSeats(lobby.body[0])||!self||self==lobby.senderId)return false;
     *this=Client{};seats=lobby.body[0];phase=Joining;id=self;host=lobby.senderId;key=lobby.sessionKey;
     serial=uint16_t(self^(self>>16));if(!serial)serial=1;
-    lastHost=joinAt=now;hello(3);retries=1;return true;
+    if(term&&hostStamp&&(term[0]||term[1]||term[2])){capsKnown=true;capsStamp=hostStamp;for(unsigned i=0;i<3;++i)capsTerm[i]=term[i];}
+    lastHost=joinAt=now;sendCaps(now);hello(3);retries=1;return true;
   }
   bool claim(uint8_t seat,uint32_t now=0){
     // Lobby event 4's second byte is the active player, not a game-start flag.
@@ -193,8 +234,11 @@ struct Client {
     if(phase==Discover||phase==Lost||p.sessionKey!=key||p.senderId==id)return false;
     const bool fromHost=p.senderId==host;
     if(phase==Joining){
+      if(fromHost&&p.type==14&&le32(p.body+3)==id&&!recovering){rejectReason=p.body[7]?p.body[7]:1;phase=Lost;count=head=tail=0;return true;}
       if(!fromHost||p.type!=4||le32(p.body+3)!=id||p.body[0]!=seats)return false;
-      if(recovering&&(p.sequence!=stamp||p.context[0]!=context[0]||p.context[1]!=context[1]||p.context[2]!=context[2])){resumeConflict=true;phase=Lost;count=head=tail=0;return false;}
+      // A native 674f32b9 host moves the room stamp at game start; the term is
+      // the room identity. Same term + an admission for us: adopt the stamp.
+      if(recovering&&(p.context[0]!=context[0]||p.context[1]!=context[1]||p.context[2]!=context[2])){resumeConflict=true;phase=Lost;count=head=tail=0;return false;}
       if(recovering&&p.body[2]&&p.body[2]!=(1u<<desiredSeat)){resumeConflict=true;phase=Lost;count=head=tail=0;return false;}
       phase=Joined;stamp=p.sequence;for(unsigned i=0;i<5;++i)context[i]=p.context[i];
       lastHost=lastHello=now;hello();
@@ -207,6 +251,7 @@ struct Client {
       if(seat>=seats||(!fromHost&&owner[seat]!=p.senderId)||len>(deck?27u:15u)||part>(deck?5u:2u))return false;
       char* text=deck?seatDecks[seat]:seatNames[seat];
       if(!part)for(unsigned i=0;i<(deck?28u:16u);++i)text[i]=0;
+      if(!deck)nameHeard[seat]=true;
       for(unsigned i=0;i<5&&part*5+i<len;++i)text[part*5+i]=char(p.body[2+i]);text[len]=0;return true;
     }
     if(fromHost){
@@ -283,6 +328,29 @@ struct Client {
       commanderCount[source]=n;wantCommanders();return true;
     }
     // Soul Dial's allocator is shared across domains (0x4207e2f8), not
+    // The same sweep carries life (kind 1): seat, revision, value.
+    if(p.type==19&&fromHost&&(p.flags&7)==1&&!(p.flags&8)&&p.sequence==stamp&&
+       p.context[0]==context[0]&&p.context[1]==context[1]&&p.context[2]==context[2]){
+      const unsigned seat=p.body[0];const uint16_t rev=le16(p.body+3);const int value=int16_t(le16(p.body+5));
+      if(seat>=seats||p.body[1]||p.body[2]||value<-999||value>999)return false;
+      if(revision[seat]&&int16_t(rev-revision[seat])<0)return false;
+      if(lifeReady[seat]&&rev==revision[seat]&&value==life[seat])return false;
+      revision[seat]=rev;life[seat]=int16_t(value);known[seat]=true;lifeReady[seat]=true;if(rev)observeRevision(rev);return true;
+    }
+    // Native 674f32b9 hosts answer a baseline request (11/16) with a sweep of
+    // DOMAIN_REPAIR 19/kind 2: seat, type, ref, the host's revision and value.
+    // Untouched counters appear at revision 0, value 0. From the host of this
+    // room it is an authoritative baseline for an unknown (or older) counter,
+    // never a new edit: life is not coupled here.
+    if(p.type==19&&fromHost&&((p.flags&7)==2||(p.flags&7)==3)&&!(p.flags&8)&&p.sequence==stamp&&
+       p.context[0]==context[0]&&p.context[1]==context[1]&&p.context[2]==context[2]){
+      const unsigned seat=p.body[0],type=p.body[1],ref=p.body[2];const uint16_t rev=le16(p.body+3);const int value=int16_t(le16(p.body+5));
+      if((p.flags&7)==3&&(type!=20||ref!=255))return false;
+      if(!validReference(seat,type,ref)||value<0||value>999)return false;
+      Counter* found=counterFor(seat,type,ref);if(!found)return false;
+      if(found->known&&(!rev||int16_t(rev-found->revision)<=0))return false;
+      found->value=value;found->revision=rev;found->reference=uint8_t(ref);found->known=true;if(rev)observeRevision(rev);return true;
+    }
     // per-counter. Initial timer/metadata revisions can already exceed an
     // untouched life domain. Learn them, including summaries, before editing.
     const unsigned kind=p.flags&7;
@@ -383,41 +451,52 @@ struct Client {
   }
   bool changeTrackedCounter(unsigned type,int delta,uint32_t now){return changeCounterFrom(type,type==10?unsigned(selected):255,delta,now);}
   bool changeCounterFrom(unsigned type,unsigned reference,int delta,uint32_t now,bool coupled=true){
+    return selected>=0&&changeCounterSeat(unsigned(selected),type,reference,delta,now,coupled);
+  }
+  // Any seated player may edit any assigned seat's counters (Soul peers do;
+  // the host accepts them), including unowned seats that a Soul Dial table
+  // tracks without a device. Shared Storm (20) always targets seat 0.
+  bool changeCounterSeat(unsigned seat,unsigned type,unsigned reference,int delta,uint32_t now,bool coupled=true){
     if(phase!=Joined||recovering||selected<0||owner[selected]!=id||!started||count>4||!delta)return false;
-    Counter* found=counterFor(selected,type,reference);if(!found)return false;
+    if(type==20)seat=0;
+    if(seat>=seats)return false;
+    Counter* found=counterFor(seat,type,reference);if(!found)return false;
     const bool isCommander=type==10&&coupled;Counter& counter=*found;
     // Setup/snapshot synchronization establishes a baseline automatically.
     // Never overwrite an unknown counter with an assumed zero.
-    if(!counter.known||(isCommander&&(!known[selected]||!lifeReady[selected])))return false;
+    if(!counter.known||(isCommander&&(!known[seat]||!lifeReady[seat])))return false;
     const int next=int(counter.value)+delta;
     if(next<0||next>999)return false;
-    const int adjusted=int(life[selected])-delta;
+    const int adjusted=int(life[seat])-delta;
     if(isCommander&&(adjusted<-999||adjusted>999))return false;
-    Packet p=base(16,isCommander?130:type==20?3:2);p.body[0]=type==20?0:selected;
+    Packet p=base(16,isCommander?130:type==20?3:2);p.body[0]=uint8_t(seat);
     p.body[1]=type;p.body[2]=counter.reference;
     uint16_t rev=nextRevision();
     put16(p.body+3,rev);put16(p.body+5,uint16_t(next));put16(p.body+7,uint16_t(counter.value));
     if(!queue(p))return false;
     p.type=17;rev=nextRevision();put16(p.body+3,rev);
     queue(p);queue(p);queue(p);counter.value=next;counter.revision=rev;
-    if(isCommander)life[selected]=adjusted;
+    if(isCommander)life[seat]=adjusted;
     lastWrite=now;return true;
   }
-  bool change(int delta,uint32_t now){
-    if(phase!=Joined||recovering||selected<0||owner[selected]!=id||!started||!known[selected]||!lifeReady[selected]||count>4)return false;
-    const int next=int(life[selected])+delta;if(next<-999||next>999||!delta)return false;
-    Packet p=base(16,1);p.body[0]=selected;
+  bool change(int delta,uint32_t now){return selected>=0&&changeSeat(unsigned(selected),delta,now);}
+  // Soul Dial lets any seated player edit any assigned seat's life; the host
+  // commits it like an owner edit (observed with native 674f32b9 peers).
+  bool changeSeat(unsigned seat,int delta,uint32_t now){
+    if(phase!=Joined||recovering||selected<0||owner[selected]!=id||!started||seat>=seats||!known[seat]||!lifeReady[seat]||count>4)return false;
+    const int next=int(life[seat])+delta;if(next<-999||next>999||!delta)return false;
+    Packet p=base(16,1);p.body[0]=uint8_t(seat);
     uint16_t rev=nextRevision();
-    put16(p.body+3,rev);put16(p.body+5,uint16_t(next));put16(p.body+7,uint16_t(life[selected]));
+    put16(p.body+3,rev);put16(p.body+5,uint16_t(next));put16(p.body+7,uint16_t(life[seat]));
     if(!queue(p))return false;
     p.type=17;rev=nextRevision();put16(p.body+3,rev);
     queue(p);queue(p);queue(p);
-    revision[selected]=rev;life[selected]=next;lastWrite=now;return true;
+    revision[seat]=rev;life[seat]=next;lastWrite=now;return true;
   }
   void tick(uint32_t now){
     if(phase==Joining&&uint32_t(now-joinAt)>=2000){
       if(retries>=4){phase=Lost;count=head=tail=0;return;}
-      hello(3);++retries;joinAt=now;
+      sendCaps(now);hello(3);++retries;joinAt=now;
     }
     if(phase==Joined){
       if(uint32_t(now-lastHost)>12000){hostMissing=true;if(!(started&&!recovering&&livePeers(now))){phase=Lost;count=head=tail=0;return;}}
@@ -448,6 +527,7 @@ struct Client {
           if(queue(p)){++extraAttempts[i];extraAt[i]=now;askedExtra=true;}
         }
         if(askedExtra){extraResyncAt=now;extraResyncPending=true;}
+        else if(countersReady())askTableBaseline(now);
         if(counterResyncPending&&uint32_t(now-counterSetupAt)>=300&&count<8){
           // Explicit forced full-resync marker from the vendor sender/receiver.
           // This retrieves legacy counter state even before a domain record exists.
@@ -469,6 +549,9 @@ struct Client {
         }
       }
       if(started&&uint32_t(now-lastRepair)>=1000){
+        // A native host answers a repair only when our revision/value differ
+        // from its own; silence after every try means the known value matches.
+        for(unsigned seat=0;seat<seats;++seat)if(!lifeReady[seat]&&repairAttempts[seat]>=4&&known[seat])lifeReady[seat]=true;
         for(unsigned seat=0;seat<seats;++seat)if(!lifeReady[seat]&&repairAttempts[seat]<4&&count<8){
           // Captured DOMAIN_REPAIR_REQUEST: key, current revision/value,
           // zero reserved suffix. Read-only request; never changes host life.
@@ -483,6 +566,8 @@ struct Client {
         else {Packet p=base(12,1);p.body[0]=claiming;if(queue(p)){++claimAttempts;claimAt=now;}}
       }
       if(uint32_t(now-lastHello)>=2000){hello();lastHello=now;}
+      // Native peers repeat PEER_CAPS about every 15 s while in a room.
+      if(uint32_t(now-capsAt)>=15000&&count<6)sendCaps(now);
     }
   }
 };

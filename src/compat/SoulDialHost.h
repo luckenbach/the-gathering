@@ -74,8 +74,11 @@ struct Host {
   }
   bool canStart(const Client& c,uint32_t now)const{
     if(!running||c.started)return false;
-    for(unsigned i=0;i<c.seats;++i){if(!c.owner[i])return false;if(i){bool live=false;for(const auto& p:peers)if(p.id==c.owner[i]&&uint32_t(now-p.seen)<12000)live=true;if(!live)return false;}}
-    return true;
+    // Unclaimed seats are allowed (tracked without a device, as on Soul Dial);
+    // every claimed peer seat must be live and at least one peer must be seated.
+    unsigned seated=0;
+    for(unsigned i=1;i<c.seats;++i){if(!c.owner[i])continue;bool live=false;for(const auto& p:peers)if(p.id==c.owner[i]&&uint32_t(now-p.seen)<12000)live=true;if(!live)return false;++seated;}
+    return seated>0;
   }
   Packet roomEvent(Client& c,unsigned flags){Packet p=base(c,12,flags);p.body[0]=c.seats;
     if(flags==4){p.body[1]=c.activePlayer;p.body[2]=freeSeats(c);}
@@ -84,9 +87,14 @@ struct Host {
     if(!canStart(c,now)||c.count>=8)return false;c.started=true;c.turnKnown=true;c.activePlayer=0;startedAt=now;
     turnRevision=c.nextRevision();c.turnSettingRevision=c.turnConfigRevision=turnRevision;revision(c);c.queue(roomEvent(c,7));requestSnapshot();return true;
   }
+  // 674f32b9 beacons carry the room state hash (same fold as the snapshot
+  // completion): HEARTBEAT body3-4 = hash, HOST_ANNOUNCE body6 = hash lo^hi.
+  // Native joiners compare it with their own copy to decide on a resync.
   Packet announce(Client& c,uint32_t now){Packet p=base(c,c.started?7:2,128);
     p.body[0]=c.seats;p.body[1]=c.activePlayer;p.body[2]=ownedMask(c,wireId(c));
-    if(!c.started){p.body[3]=freeSeats(c);unsigned n=0;for(const auto& q:peers)n+=q.id&&uint32_t(now-q.seen)<12000;p.body[4]=n;}
+    const uint16_t hash=stateHash(c);
+    if(!c.started){p.body[3]=freeSeats(c);unsigned n=0;for(const auto& q:peers)n+=q.id&&uint32_t(now-q.seen)<12000;p.body[4]=n;p.body[6]=uint8_t(hash^(hash>>8));}
+    else put16(p.body+3,hash);
     p.body[5]=mode(c)|(freeSeats(c)?128:0);return p;
   }
   Packet timer(Client& c,uint32_t now){Packet p=base(c,15);p.body[0]=c.seats;p.body[1]=c.activePlayer;
@@ -144,6 +152,15 @@ struct Host {
     put32(p.body+3,recipient);p.body[7]=mode(c);return c.queue(p);
   }
   bool reject(Client& c,uint32_t recipient){Packet p=base(c,14);p.body[0]=c.seats;p.body[1]=c.activePlayer;put32(p.body+3,recipient);p.body[7]=1;return c.queue(p);}
+  // A 674f32b9 joiner keeps its room revision (context 3-4) across rejoins and
+  // drops every FULL_STATE (type 5, incl. the 'F' completion) whose revision is
+  // older than its own: it then spins on "Connected to lobby". Keep the room
+  // revision strictly above any revision a joiner or admitted peer reports.
+  bool followRevision(Client& c,const Packet& p){
+    const uint16_t theirs=le16(p.context+3),ours=le16(c.context+3);
+    if(!theirs||int16_t(theirs-ours)<=0)return false;
+    uint16_t next=theirs+1;if(!next)next=1;put16(c.context+3,next);return true;
+  }
   bool sameEpoch(const Client& c,const Packet& p)const{return p.context[0]==c.context[0]&&p.context[1]==c.context[1]&&p.context[2]==c.context[2];}
   bool ackQueued(const Client& c,const Packet& p)const{
     for(unsigned n=0;n<c.count;++n){const auto& q=c.outgoing[(c.tail+n)%8];
@@ -153,13 +170,13 @@ struct Host {
     }return false;
   }
   bool setPartner(Client& c,unsigned source,bool enabled){
-    if(!running||source>=c.seats||!c.owner[source]||c.count>5)return false;
+    if(!running||source>=c.seats||c.count>5)return false;
     c.commanderCount[source]=enabled?2:1;Packet p=base(c,12,8);p.body[0]=source;p.body[1]=c.commanderCount[source];
     revision(c);for(unsigned i=0;i<5;++i)p.context[i]=c.context[i];c.queue(p);c.queue(p);requestSnapshot();return true;
   }
   // Local host controls can edit any assigned seat; never change its owner.
   bool edit(Client& c,unsigned seat,unsigned type,unsigned ref,int delta,bool coupled=true){
-    if(!running||!c.started||seat>=c.seats||!c.owner[seat]||!delta||c.count>=8)return false;
+    if(!running||!c.started||seat>=c.seats||!delta||c.count>=8)return false;
     auto* tracked=type==254?nullptr:counter(c,seat,type,ref);
     if(type!=254&&!tracked)return false;
     const int previous=type==254?c.life[seat]:tracked->value,next=previous+delta;
@@ -184,9 +201,10 @@ struct Host {
       if(!who){if(c.started||!freeSeats(c)){reject(c,p.senderId);return false;}for(auto& candidate:peers)if(!candidate.id){who=&candidate;break;}}
       if(!who){reject(c,p.senderId);return false;}
       if(c.count==8)return false;
-      who->id=p.senderId;who->seen=now;acknowledge(c,p.senderId);if(c.started&&ownedMask(c,p.senderId))who->recoveryCursor=0;requestSnapshot(false);return true;
+      who->id=p.senderId;who->seen=now;followRevision(c,p);acknowledge(c,p.senderId);if(c.started&&ownedMask(c,p.senderId))who->recoveryCursor=0;requestSnapshot(false);return true;
     }
     if(!who||!sameEpoch(c,p))return false;
+    if(followRevision(c,p))requestSnapshot();
     // Fixed-stamp message families must match this game before renewing a peer.
     if(p.type<=30&&((0x7f1fbd60u>>p.type)&1)&&p.sequence!=c.stamp)return false;
     who->seen=now;
@@ -214,7 +232,8 @@ struct Host {
     if(!c.started)return false;
     if(p.type==11&&p.flags==32){
       if(!c.turnEnabled)return false;
-      if(!ownedMask(c,p.senderId)||(ownedMask(c,p.senderId)&(1u<<c.activePlayer))==0||le16(p.body+3)!=1||
+      // A seated peer passes its own turn, or the turn of a seat nobody holds.
+      if(!ownedMask(c,p.senderId)||((ownedMask(c,p.senderId)&(1u<<c.activePlayer))==0&&c.owner[c.activePlayer])||le16(p.body+3)!=1||
          p.body[0]!=c.seats||p.body[1]!=c.activePlayer||(who->passed&&int16_t(le16(p.context+3)-who->lastPassRevision)<=0))return false;
       // The legacy suffix is the request clock. Confirm ABOVE it so native
       // peers do not discard a valid Didget pass as an older global record.
@@ -223,7 +242,7 @@ struct Host {
     }
     if(p.type==11&&p.flags==16){
       const unsigned seat=p.body[4],type=p.body[3],ref=p.body[2];
-      if(seat>=c.seats||!c.owner[seat]||!counter(c,seat,type,ref)||le16(p.body+5)||le16(p.body+7))return false;
+      if(seat>=c.seats||!counter(c,seat,type,ref)||le16(p.body+5)||le16(p.body+7))return false;
       requestSnapshot();return true; // Existing known zero/nonzero baselines; never write zero.
     }
     if(p.type!=16&&p.type!=17)return false;
@@ -261,7 +280,7 @@ struct Host {
     if(kind==3&&(p.body[1]!=20||p.body[2]!=255))return false;
     int value=int16_t(le16(p.body+5));if(value<-999||value>999)return false;
     Client::Counter* tracked=nullptr;
-    if(kind==1){if(p.body[1]||p.body[2]||!ownedMask(c,p.senderId)||!c.owner[seat])return false;
+    if(kind==1){if(p.body[1]||p.body[2]||!ownedMask(c,p.senderId))return false;
     }else if(kind==2||kind==3){tracked=counter(c,seat,p.body[1],p.body[2]);if(!tracked||value<0||
       !ownedMask(c,p.senderId))return false;
     }else return false;

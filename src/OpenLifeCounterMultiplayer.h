@@ -32,10 +32,12 @@ public:
     if(!coordinator.begin(state,id_,seats,entropy,now,room,startingLife,turns,roomId))return false;
     lease.start(state,now); resetNames(); return true;
   }
-  bool join(const Packet& announcement,uint32_t now) {
+  // announcement: HOST_ANNOUNCE or in-game HEARTBEAT. term/stamp: optional room
+  // term and session stamp heard from the host (needed by native 674f32b9 hosts).
+  bool join(const Packet& announcement,uint32_t now,const uint8_t* term=nullptr,uint16_t stamp=0) {
     if(active()||!send_||!id_)return false;
     coordinator={};lease={};damage={};resetNames();
-    return state.join(announcement,id_,now);
+    return state.join(announcement,id_,now,term,stamp);
   }
   bool active()const{return state.phase==SoulDialProtocol::Client::Joining||state.phase==SoulDialProtocol::Client::Joined;}
   bool isCoordinator()const{return coordinator.running;}
@@ -45,6 +47,33 @@ public:
     if(state.selected<0)return false;
     return coordinator.running?coordinator.edit(state,state.selected,type,reference,delta,true)
       :type==Life?state.change(delta,now):state.changeCounterFrom(type,reference,delta,now,true);
+  }
+  // Life edit for any assigned seat (the Dial allows this to every seated player).
+  bool adjustSeat(unsigned seat,int delta,uint32_t now){
+    if(state.selected<0||seat>=state.seats)return false;
+    return coordinator.running?coordinator.edit(state,seat,Life,255,delta,true):state.changeSeat(seat,delta,now);
+  }
+  // Counter edit for any assigned seat. type: Counter (Life included);
+  // reference: commander source seat (A) or source+6 (B), else 255. coupled:
+  // commander damage also lowers life, as Soul Dial does.
+  bool adjustCounter(unsigned seat,unsigned type,int delta,uint32_t now,unsigned reference=255,bool coupled=true){
+    if(state.selected<0)return false;
+    if(type==Life)return adjustSeat(seat,delta,now);
+    if(type==Storm)seat=0;
+    return coordinator.running?coordinator.edit(state,seat,type,reference,delta,coupled)
+      :state.changeCounterSeat(seat,type,reference,delta,now,coupled);
+  }
+  // Partner (second commander) for a seat: own seat, or any seat when hosting.
+  bool setPartnerFor(unsigned seat,bool enabled){
+    if(coordinator.running&&seat<state.seats&&state.phase==SoulDialProtocol::Client::Joined&&!state.recovering)
+      return coordinator.setPartner(state,seat,enabled);
+    return int(seat)==state.selected&&setPartner(enabled);
+  }
+  // Game clock in ms since start (host timer frames / own start), 0 before.
+  uint32_t elapsed(uint32_t now)const{
+    if(!state.started)return 0;
+    if(coordinator.running)return uint32_t(now-coordinator.startedAt);
+    return state.elapsedAt?state.elapsedMs+uint32_t(now-state.elapsedAt):0;
   }
   bool pass(uint32_t now){return state.canPass()&&(coordinator.running?coordinator.pass(state,now):state.passTurn(now));}
   bool setTurnTracking(bool enabled,uint32_t now){return state.selected>=0&&(coordinator.running
@@ -56,7 +85,7 @@ public:
     state.queue(p);state.queue(p);state.commanderCount[state.selected]=p.body[1];state.wantCommanders();return true;
   }
   bool attack(unsigned target,const Damage& hit,uint32_t now){return damage.begin(state,coordinator.running?&coordinator:nullptr,target,hit,now);}
-  void labels(const char* player,const char* deck="") {copy(name_,player);copy(deck_,deck);resetNames();}
+  void labels(const char* player,const char* deck="") {copy(name_,player);copy(deck_,deck,27);resetNames();}
   const SoulDialProtocol::Client::Counter* counter(unsigned seat,unsigned type,unsigned reference=255){
     return coordinator.running?coordinator.counter(state,seat,type,reference):state.counterFor(seat,type,reference);
   }
@@ -130,8 +159,10 @@ public:
   uint32_t sendFailures=0;
 private:
   uint32_t id_,lastSend_=0,shadowAt_=0;Send send_;void* context_;
-  char name_[16]="Counter",deck_[16]="";unsigned namePart_=0;
-  static void copy(char* out,const char* in){unsigned i=0;if(in)for(;i<15&&in[i];++i)out[i]=in[i];out[i]=0;}
+  char name_[16]="Counter",deck_[28]="";unsigned namePart_=0;
+  static void copy(char* out,const char* in,unsigned max=15){unsigned i=0;if(in)for(;i<max&&in[i];++i)out[i]=in[i];out[i]=0;}
+  // Name: 3 five-byte parts. Deck: 3 parts, or up to 6 for labels over 15 bytes.
+  unsigned labelParts()const{unsigned n=0;while(deck_[n])++n;return 3+(n>15?(n+4)/5:3);}
   void resetNames(){namePart_=0;}
   bool emit(const uint8_t* b,size_t n){return send_&&send_(b,n,context_);}
   void sendLease(uint8_t kind,uint32_t now){
@@ -140,15 +171,17 @@ private:
     f.encode(b);if(!emit(b,sizeof(b)))++sendFailures;lease.lastSend=now;
   }
   void sendName(){
-    if(namePart_>=6||state.count>=4)return;
-    const bool deck=namePart_>=3;const unsigned part=namePart_%3;const char* text=deck?deck_:name_;
+    const unsigned parts=labelParts();
+    if(namePart_>=parts||state.count>=4)return;
+    const bool deck=namePart_>=3;const unsigned part=deck?namePart_-3:namePart_;const char* text=deck?deck_:name_;
     unsigned length=0;while(text[length])++length;
     if(coordinator.running){
-      for(unsigned i=0;i<16;++i){coordinator.names[state.selected][i]=name_[i];coordinator.decks[state.selected][i]=deck_[i];}
+      for(unsigned i=0;i<16;++i)coordinator.names[state.selected][i]=name_[i];
+      for(unsigned i=0;i<28;++i)coordinator.decks[state.selected][i]=deck_[i];
       coordinator.nameLength[state.selected]=0;coordinator.deckLength[state.selected]=0;
       while(name_[coordinator.nameLength[state.selected]])++coordinator.nameLength[state.selected];
       while(deck_[coordinator.deckLength[state.selected]])++coordinator.deckLength[state.selected];
-      coordinator.requestSnapshot();namePart_=6;return;}
+      coordinator.requestSnapshot();namePart_=parts;return;}
     Packet p=state.base(13,uint8_t((deck?2:1)|(part<<4)));p.body[0]=state.selected;p.body[1]=length;
     for(unsigned i=0;i<5&&part*5+i<length;++i)p.body[2+i]=text[part*5+i];if(state.queue(p))++namePart_;
   }
