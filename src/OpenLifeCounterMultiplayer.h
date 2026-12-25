@@ -9,7 +9,12 @@ using Packet = SoulDialProtocol::Packet;
 using Damage = SoulDialProtocol::Directed::Input;
 enum Counter : unsigned { Life=254, Poison=0, Energy=1, Experience=2,
   Commander=10, WhiteMana=11, BlueMana=12, BlackMana=13, RedMana=14,
-  GreenMana=15, ColorlessMana=16, Storm=20 };
+  GreenMana=15, ColorlessMana=16, Storm=20,
+  // Optional native counters (a seat has one only after someone adds it).
+  // Monarch, Initiative, Ascend, K.O and Day/Night are on/off (0 or 1);
+  // Monarch and Initiative have one holder; Storm and Day/Night are shared.
+  Treasure=3, Radiation=4, Monarch=5, Initiative=6, Ascend=7, DayNight=8,
+  CommanderTax=9, Shield=17, KnockedOut=18, Food=21 };
 
 // Single-threaded session controller. Feed received bytes and call tick from
 // your main loop, never from an ESP-NOW callback. The application owns radio,
@@ -59,7 +64,11 @@ public:
   bool adjustCounter(unsigned seat,unsigned type,int delta,uint32_t now,unsigned reference=255,bool coupled=true){
     if(state.selected<0)return false;
     if(type==Life)return adjustSeat(seat,delta,now);
-    if(type==Storm)seat=0;
+    if(SoulDialProtocol::Client::sharedType(type))seat=0;
+    // Monarch/Initiative have one holder: taking it clears whoever had it.
+    if(SoulDialProtocol::Client::exclusiveType(type)&&delta>0)
+      for(unsigned other=0;other<state.seats;++other){const auto* held=counter(other,type);
+        if(other!=seat&&held&&held->known&&held->value>0)adjustCounter(other,type,-held->value,now,reference,coupled);}
     return coordinator.running?coordinator.edit(state,seat,type,reference,delta,coupled)
       :state.changeCounterSeat(seat,type,reference,delta,now,coupled);
   }
@@ -120,7 +129,7 @@ public:
   // clock offset), so every stored timestamp stays meaningful.
   struct HostImage {uint32_t magic=0,size=0,device=0,savedAt=0;SoulDialProtocol::Client state{};
     SoulDialProtocol::Host coordinator{};SoulDialProtocol::Lease lease{};char name[16]{},deck[28]{};};
-  static constexpr uint32_t HostImageMagic=0x31484253u; // "SBH1"
+  static constexpr uint32_t HostImageMagic=0x32484253u; // "SBH2" (optional counters)
   bool hostImage(HostImage& out,uint32_t now)const{
     if(!coordinator.running)return false;
     out=HostImage{};out.magic=HostImageMagic;out.size=sizeof(HostImage);out.device=id_;out.savedAt=now;
