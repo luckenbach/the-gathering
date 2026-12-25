@@ -26,6 +26,7 @@ public:
   SoulDialProtocol::Host coordinator;
   SoulDialProtocol::Lease lease;
   SoulDialProtocol::Directed damage;
+  SoulDialProtocol::Reconcile reconcile; // host only: peers' digests after a restore
 
   Session(uint32_t deviceId, Send send, void* context=nullptr)
     : id_(deviceId), send_(send), context_(context) {}
@@ -35,6 +36,7 @@ public:
     uint32_t roomId=0xd1d60000u|(entropy&65535);
     if(roomId==id_)roomId^=0x10000u;
     if(!coordinator.begin(state,id_,seats,entropy,now,room,startingLife,turns,roomId))return false;
+    reconcile={};
     lease.start(state,now); resetNames(); return true;
   }
   // announcement: HOST_ANNOUNCE or in-game HEARTBEAT. term/stamp: optional room
@@ -65,12 +67,25 @@ public:
     if(state.selected<0)return false;
     if(type==Life)return adjustSeat(seat,delta,now);
     if(SoulDialProtocol::Client::sharedType(type))seat=0;
-    // Monarch/Initiative have one holder: taking it clears whoever had it.
-    if(SoulDialProtocol::Client::exclusiveType(type)&&delta>0)
+    // Monarch/Initiative have one holder: taking it clears whoever had it. All
+    // or nothing: check the send queue has room for every edit first, and give
+    // it back if the new holder's edit still fails, so it never ends up unheld.
+    if(SoulDialProtocol::Client::exclusiveType(type)&&delta>0){
+      if(seat>=state.seats)return false;
+      const auto* mine=counter(seat,type);
+      if(!mine||(mine->known&&mine->value+delta>1))return false;
+      unsigned holders=0;int previous=-1;
       for(unsigned other=0;other<state.seats;++other){const auto* held=counter(other,type);
-        if(other!=seat&&held&&held->known&&held->value>0)adjustCounter(other,type,-held->value,now,reference,coupled);}
-    return coordinator.running?coordinator.edit(state,seat,type,reference,delta,coupled)
-      :state.changeCounterSeat(seat,type,reference,delta,now,coupled);
+        if(other!=seat&&held&&held->known&&held->value>0){++holders;previous=int(other);}}
+      // A host queues one frame per edit into 8 slots; a joiner needs count<=4 before each.
+      if(coordinator.running?state.count+holders+1>8:state.count+holders>4)return false;
+      for(unsigned other=0;other<state.seats;++other){const auto* held=counter(other,type);
+        if(other!=seat&&held&&held->known&&held->value>0&&!edit(other,type,-held->value,now,reference,coupled))return false;}
+      if(edit(seat,type,delta,now,reference,coupled))return true;
+      if(previous>=0)edit(unsigned(previous),type,1,now,reference,coupled);
+      return false;
+    }
+    return edit(seat,type,delta,now,reference,coupled);
   }
   // Partner (second commander) for a seat: own seat, or any seat when hosting.
   bool setPartnerFor(unsigned seat,bool enabled){
@@ -86,10 +101,13 @@ public:
   }
   // Pass on behalf of whoever holds the turn (override). Coordinator: advance.
   bool passAny(uint32_t now){
-    if(coordinator.running)return state.selected>=0&&state.turnKnown&&coordinator.pass(state,now);
+    if(coordinator.running){if(state.selected<0||!state.turnKnown||!coordinator.pass(state,now))return false;reconcile.until=0;return true;}
     return state.canPass()?pass(now):state.passOverride(now);
   }
-  bool pass(uint32_t now){return state.canPass()&&(coordinator.running?coordinator.pass(state,now):state.passTurn(now));}
+  bool pass(uint32_t now){
+    if(!state.canPass()||!(coordinator.running?coordinator.pass(state,now):state.passTurn(now)))return false;
+    if(coordinator.running)reconcile.until=0;return true;
+  }
   bool setTurnTracking(bool enabled,uint32_t now){return state.selected>=0&&(coordinator.running
     ?coordinator.setTurnPassing(state,enabled,state.selected,now):state.setTurnPassing(enabled,now));}
   bool setPartner(bool enabled){
@@ -151,6 +169,10 @@ public:
     state=in.state;coordinator=in.coordinator;lease=in.lease;damage={};
     for(unsigned i=0;i<16;++i)name_[i]=in.name[i];name_[15]=0;for(unsigned i=0;i<28;++i)deck_[i]=in.deck[i];deck_[27]=0;
     state.count=state.head=state.tail=0;coordinator.snapshot=false;coordinator.snapshotAgain=false;coordinator.cursor=0;
+    // Peers that outlived the restart may hold newer values: take them from their
+    // digests (and, for 30 s, a turn they saw that this image missed).
+    reconcile={};reconcile.until=(now+30000)?now+30000:1;
+    reconcile.restoredAt=now;reconcile.probeAt=now+1500;reconcile.probes=2;
     if(snapshot)coordinator.requestSnapshot();namePart_=labelParts();return true;
   }
   // Best-effort intentional departure. Call before shutting down the radio.
@@ -159,7 +181,7 @@ public:
     if(coordinator.running){coordinator.exportState(state);sendLease(2,now);}
     Packet p=state.base(8);p.body[0]=state.seats;p.body[1]=state.selected>=0?state.selected:0;
     if(active()){uint8_t b[28];SoulDialProtocol::encode(p,b);for(unsigned i=0;i<3;++i)emit(b,sizeof(b));}
-    coordinator={};lease={};damage={};state={};resetNames();
+    coordinator={};lease={};damage={};state={};reconcile={};resetNames();
   }
   // Radio adapter must reject a changed MAC for an already-bound sender ID.
   // A newly observed coordinator lease is trusted only when its source MAC
@@ -181,7 +203,7 @@ public:
       }return true;
     }
     Packet p;if(decode(bytes,length,p)!=Result::Ok)return false;
-    if(coordinator.running)return coordinator.receive(state,p,now);
+    if(coordinator.running)return coordinator.receive(state,p,now,&reconcile);
     const bool accepted=state.receive(p,now);damage.observe(state,p);return accepted;
   }
   void tick(uint32_t now){
@@ -196,6 +218,11 @@ public:
         if(uint32_t(now-state.lastHello)>=2000&&state.count<7){state.hello();state.lastHello=now;}}
     }
     if(lease.managed&&uint32_t(now-lease.lastSend)>=500)sendLease(coordinator.running?1:0,now);
+    if(coordinator.running&&reconcile.probes&&int32_t(now-reconcile.probeAt)>=0){
+      // Once a peer is back after a restore, nudge it (twice) to report its values.
+      bool back=false;for(const auto& q:coordinator.peers)back|=q.id&&int32_t(q.seen-reconcile.restoredAt)>0;
+      if(back&&coordinator.retryLife(state,state.selected>=0?unsigned(state.selected):0)){--reconcile.probes;reconcile.probeAt=now+4000;}
+    }
     if(coordinator.running)coordinator.tick(state,now);else state.tick(now);
     damage.tick(state,coordinator.running?&coordinator:nullptr,now);
     if(state.selected>=0){state.wantCommanders();state.wantExtras(now);sendName();}
@@ -205,6 +232,10 @@ public:
   uint32_t sendFailures=0;
 private:
   uint32_t id_,lastSend_=0,shadowAt_=0;Send send_;void* context_;
+  bool edit(unsigned seat,unsigned type,int delta,uint32_t now,unsigned reference,bool coupled){
+    return coordinator.running?coordinator.edit(state,seat,type,reference,delta,coupled)
+      :state.changeCounterSeat(seat,type,reference,delta,now,coupled);
+  }
   char name_[16]="Counter",deck_[28]="";unsigned namePart_=0;
   static void copy(char* out,const char* in,unsigned max=15){unsigned i=0;if(in)for(;i<max&&in[i];++i)out[i]=in[i];out[i]=0;}
   // Name: 3 five-byte parts. Deck: 3 parts, or up to 6 for labels over 15 bytes.
