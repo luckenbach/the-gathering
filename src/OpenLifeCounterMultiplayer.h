@@ -107,10 +107,42 @@ public:
   }
   // Caller stores ticket.channel and ticket.mac from its actual radio binding.
   bool ticket(SoulDialProtocol::ResumeTicket& t)const{
+    if(coordinator.running)return false; // a host resumes with restoreHost, never as a joiner
     if(state.selected<0||!state.started||state.recovering||state.host==id_)return false;
     t.self=id_;t.host=state.host;t.key=state.key;t.stamp=state.stamp;t.seat=state.selected;t.seats=state.seats;
     t.mixedRoom=true;t.managedRoom=state.managedRoom;
     for(unsigned i=0;i<3;++i)t.term[i]=state.context[i];return true;
+  }
+  // Host resume. A coordinator's whole room state is plain data: save it
+  // (rate-limited) and restore it after a reboot so joined devices continue
+  // with the same code, term, stamp and revisions. The caller must keep one
+  // monotonic timeline: after a restore, pass now >= image.savedAt (e.g. a
+  // clock offset), so every stored timestamp stays meaningful.
+  struct HostImage {uint32_t magic=0,size=0,device=0,savedAt=0;SoulDialProtocol::Client state{};
+    SoulDialProtocol::Host coordinator{};SoulDialProtocol::Lease lease{};char name[16]{},deck[28]{};};
+  static constexpr uint32_t HostImageMagic=0x31484253u; // "SBH1"
+  bool hostImage(HostImage& out,uint32_t now)const{
+    if(!coordinator.running)return false;
+    out=HostImage{};out.magic=HostImageMagic;out.size=sizeof(HostImage);out.device=id_;out.savedAt=now;
+    out.state=state;out.coordinator=coordinator;out.lease=lease;
+    for(unsigned i=0;i<16;++i)out.name[i]=name_[i];for(unsigned i=0;i<28;++i)out.deck[i]=deck_[i];return true;
+  }
+  // A value that changes whenever the room's meaningful state does (owners,
+  // labels, life, counters, topology, turn): save on change, not on timers.
+  uint32_t hostChangeKey(){
+    if(!coordinator.running)return 0;
+    uint32_t k=coordinator.stateHash(state);k=k*31u+coordinator.turnNumber;k=k*31u+state.activePlayer;
+    k=k*31u+state.started;k=k*31u+state.turnEnabled;k=k*31u+state.domainClock;return k?k:1;
+  }
+  // snapshot=false: peers keep their copy and no full state burst is pushed
+  // (a native Soul Dial re-ran its game-start screen on that burst mid-game).
+  bool restoreHost(const HostImage& in,uint32_t now,bool snapshot=true){
+    if(active()||in.magic!=HostImageMagic||in.size!=sizeof(HostImage)||in.device!=id_||!in.coordinator.running)return false;
+    if(int32_t(now-in.savedAt)<0)return false; // the caller's clock must continue the saved timeline
+    state=in.state;coordinator=in.coordinator;lease=in.lease;damage={};
+    for(unsigned i=0;i<16;++i)name_[i]=in.name[i];name_[15]=0;for(unsigned i=0;i<28;++i)deck_[i]=in.deck[i];deck_[27]=0;
+    state.count=state.head=state.tail=0;coordinator.snapshot=false;coordinator.snapshotAgain=false;coordinator.cursor=0;
+    if(snapshot)coordinator.requestSnapshot();namePart_=labelParts();return true;
   }
   // Best-effort intentional departure. Call before shutting down the radio.
   // Persistence policy is the application's responsibility (see integration).
