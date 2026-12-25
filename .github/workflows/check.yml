@@ -13,6 +13,9 @@ jobs:
       - run: node tests/run.mjs
   arduino:
     runs-on: ubuntu-latest
+    env:
+      # Toolchain downloads from github.com can stall on self-hosted runners.
+      ARDUINO_NETWORK_CONNECTION_TIMEOUT: 300s
     steps:
       - uses: actions/checkout@v4
       # The install script with a fixed version needs no GitHub API token, so the
@@ -22,5 +25,10 @@ jobs:
           curl -fsSL https://raw.githubusercontent.com/arduino/arduino-cli/v1.6.1/install.sh | BINDIR="$HOME/.local/bin" sh -s 1.6.1
           echo "$HOME/.local/bin" >> "$GITHUB_PATH"
       - run: arduino-cli core update-index --additional-urls https://espressif.github.io/arduino-esp32/package_esp32_index.json
-      - run: arduino-cli core install esp32:esp32@3.3.11 --additional-urls https://espressif.github.io/arduino-esp32/package_esp32_index.json
+      - run: |
+          for attempt in 1 2 3; do
+            arduino-cli core install esp32:esp32@3.3.11 --additional-urls https://espressif.github.io/arduino-esp32/package_esp32_index.json && exit 0
+            echo "core install attempt $attempt failed"; sleep 15
+          done
+          exit 1
       - run: arduino-cli compile --fqbn esp32:esp32:esp32s3 --library . examples/SerialCounter
