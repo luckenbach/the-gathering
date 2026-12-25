@@ -97,6 +97,16 @@ struct Client {
     passIntentRevision=nextRevision();
     if(!queue(passIntent()))return false;turnPending=true;turnFailed=false;turnSentAt=turnRetryAt=now;turnSentOnce=true;return true;
   }
+  // Override: advance the turn whoever holds it (any seated player may, as
+  // on a Soul Dial table). Proposes the next turn in the native turn domain
+  // (16/kind 4: next seat, direction 1, round); the host commits it.
+  bool passOverride(uint32_t now){
+    if(phase!=Joined||!started||recovering||selected<0||owner[selected]!=id||!turnEnabled||!turnKnown||turnPending||count>5||turnNumber>=4095)return false;
+    const unsigned next=(activePlayer+1)%seats;const uint32_t round=turnNumber+(next==0);
+    Packet p=base(16,4);p.body[0]=uint8_t(next);p.body[1]=1;const uint16_t rev=nextRevision();put16(p.body+3,rev);put16(p.body+5,uint16_t(next));
+    put16(p.body+7,uint16_t(round));put16(p.context+3,uint16_t(round>>16));
+    if(!queue(p))return false;queue(p);turnSentAt=turnRetryAt=now;return true;
+  }
   Packet restartIntent(){Packet p=base(17,4);p.body[0]=turnOriginSeat;p.body[1]=1;put16(p.body+3,turnRestartRevision);put16(p.body+5,turnOriginSeat);put16(p.body+7,1);put16(p.context+3,0);return p;}
   void requestNativeRestart(uint32_t now){turnRestartRevision=nextRevision();turnRestartPending=true;turnRestartAttempts=0;turnRestartAt=now-500;}
   Packet settingIntent(){Packet p=base(17,6);p.body[0]=activePlayer;p.body[1]=settingDesired?1:65;put16(p.body+3,settingIntentRevision);return p;}
