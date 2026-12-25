@@ -266,8 +266,10 @@ struct Host {
       // Native sender 0x4207eb04: turn count is body7 LOW + context3 HIGH.
       // This suffix is not a room revision; direction is body1, running flag4.
       const unsigned active=le16(p.body+5);const uint32_t turn=le16(p.body+7)|(uint32_t(le16(p.context+3))<<16);
+      // The next seat may have no device: a Soul Dial table keeps deviceless
+      // players in turn order, and a Dial passes to them like to any seat.
       if(p.body[1]>1||p.body[2]||active!=seat||!turn||turn>4095||
-         !ownedMask(c,p.senderId)||!c.owner[active])return false;
+         !ownedMask(c,p.senderId))return false;
       const uint32_t current=Client::tableTurnCount(turnNumber,c.activePlayer,c.seats);
       const uint32_t proposed=Client::tableTurnCount(turn,active,c.seats);
       // Soul Dial turn control belongs to the table: any assigned peer can

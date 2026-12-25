@@ -48,5 +48,10 @@ extern "C" int run(){
  CHECK(a.passAny(now));pump(2000);CHECK(b.state.activePlayer==0&&c.state.activePlayer==0);
  CHECK(a.passAny(now));pump(2000);CHECK(b.state.activePlayer==1&&!a.state.canPass());
  CHECK(a.passAny(now));pump(2000);CHECK(c.state.activePlayer==2);
+ // A Soul Dial passes with a native turn proposal (16/kind 4), also into the
+ // deviceless seat and on from it into the next round.
+ CHECK(c.state.passOverride(now));pump(2000);CHECK(a.state.activePlayer==3&&b.state.activePlayer==3&&c.state.activePlayer==3);
+ const uint32_t round=a.coordinator.turnNumber;
+ CHECK(b.state.passOverride(now));pump(2000);CHECK(a.state.activePlayer==0&&b.state.activePlayer==0&&c.state.activePlayer==0&&a.coordinator.turnNumber==round+1);
  return 0;
 }
