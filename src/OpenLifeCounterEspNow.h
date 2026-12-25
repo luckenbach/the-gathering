@@ -24,6 +24,8 @@ public:
   // false: stay on the current channel while idle (no discovery hopping).
   // Required while a soft AP serves clients on the same radio.
   bool hopping=true;
+  // Optional diagnostics: called from poll() for every decoded room frame.
+  void (*tap)(const SoulDialProtocol::Packet& p,const uint8_t* mac,int8_t rssi)=nullptr;
   // withAp: run ESP-NOW beside a soft AP (WIFI_AP_STA). Start the soft AP on
   // the same channel first. Channel changes then deauthenticate AP clients.
   bool begin(uint8_t channel=1,bool withAp=false){
@@ -71,6 +73,7 @@ public:
     Frame f;while(pop(f)){
       if(f.length==28){Packet p;if(SoulDialProtocol::decode(f.bytes,f.length,p)!=SoulDialProtocol::Result::Ok)continue;
         if(SoulDialProtocol::roomBeacon(p))observeLobby(p,f,now);else observeRoomTraffic(p,f,now);
+        if(tap)tap(p,f.mac,f.rssi);
         if(!checkBinding(p.senderId,f.mac)){++bindingDrops;continue;}
         for(unsigned i=0;i<n;++i){Session* s=list[i];if(!s||!s->active())continue;
           if(!s->isCoordinator()&&p.senderId==s->state.host&&memcmp(f.mac,hostMac_,6)){++hostMacDrops;continue;}

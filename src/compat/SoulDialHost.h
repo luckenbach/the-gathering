@@ -5,6 +5,16 @@
 // Independent bounded coordinator for the verified v5 subset.
 // Host succession is composed by Session using the separate Lease extension.
 namespace SoulDialProtocol {
+// Peers' DOMAIN_DIGEST reports (type 18) and turn views, for anti-entropy after
+// a host restore. Kept outside Host so a saved HostImage keeps its layout.
+// until: end of the window in which a peer majority may move a restored turn on.
+struct Reconcile {
+  struct Report {uint32_t peer=0,at=0;uint8_t seat=0,type=0,ref=0;uint16_t revision=0;int16_t value=0;};
+  struct TurnView {uint32_t peer=0,at=0;uint8_t seat=0;};
+  Report reports[24]{};TurnView turnViews[3]{};uint32_t until=0;
+  // After a restore: when to repeat one unchanged commit (see Host::retryLife).
+  uint32_t restoredAt=0,probeAt=0;uint8_t probes=0;
+};
 struct Host {
   // caps: last PEER_CAPS word. Native Soul Dial peers advertise bits beyond
   // LibraryCaps (e.g. 0x01bf); they may own several seats ("quick add").
@@ -193,7 +203,7 @@ struct Host {
     else {tracked->value=next;tracked->revision=rev;tracked->known=true;if(type==10){lastCommanderRef[seat]=ref;c.life[seat]=life;c.revision[seat]=rev;}}
     revision(c);requestSnapshot();return true;
   }
-  bool receive(Client& c,const Packet& p,uint32_t now){
+  bool receive(Client& c,const Packet& p,uint32_t now,Reconcile* r=nullptr){
     if(!running||!p.senderId||p.senderId==c.id||p.senderId==wireId(c)||p.sessionKey!=c.key||p.type==33)return false;
     Peer* who=peer(p.senderId);
     if(p.type==3){
@@ -252,6 +262,10 @@ struct Host {
       if(seat>=c.seats||!counter(c,seat,type,ref)||le16(p.body+5)||le16(p.body+7))return false;
       requestSnapshot();return true; // Existing known zero/nonzero baselines; never write zero.
     }
+    // 674f32b9 joiners broadcast a DOMAIN_DIGEST about every 12 s: one frame per
+    // value they have touched, flags 0x10|kind (1 life, 2 counter, 3 shared),
+    // body seat, type, ref, revision, value, then the room term.
+    if(p.type==18)return r&&(p.flags&0xf8)==0x10&&digest(c,*r,*who,p,now);
     if(p.type!=16&&p.type!=17)return false;
     const unsigned kind=p.flags&7,seat=p.body[0];const uint16_t rev=le16(p.body+3);
     if(seat>=c.seats||!rev||(p.flags&8))return false;
@@ -259,6 +273,8 @@ struct Host {
       if((p.body[1]!=1&&p.body[1]!=65)||p.body[2]||le16(p.body+5)||le16(p.body+7)||!ownedMask(c,p.senderId)||
          (c.turnSettingRevision&&int16_t(rev-c.turnSettingRevision)<=0))return false;
       unsigned actor=0;for(unsigned i=0;i<c.seats;++i)if(c.owner[i]==p.senderId)actor=i;
+      // A native peer repeats this setting about every 5 s with its active seat at body 0.
+      if(r&&(p.body[1]==1)==c.turnEnabled&&c.turnEnabled)turnView(c,*r,*who,p.body[0],now);
       return setTurnPassing(c,p.body[1]==1,actor,now,rev);
     }
     if(kind==4){
@@ -281,7 +297,7 @@ struct Host {
       }
       // The host confirms above the sender's clock, rather than tying the
       // revision and allowing native sender-id arbitration to discard it.
-      c.observeRevision(rev);turnRevision=c.nextRevision();c.activePlayer=active;c.turnKnown=true;turnNumber=turn;
+      c.observeRevision(rev);turnRevision=c.nextRevision();c.activePlayer=active;c.turnKnown=true;turnNumber=turn;if(r)r->until=0;
       if(c.extraFor(0,0).value){c.extraFor(0,0).value=0;c.extraFor(0,0).revision=c.nextRevision();}
       turnNotifyPending=true;notifyTurn(c,now);revision(c);requestSnapshot();return true;
     }
@@ -312,6 +328,73 @@ struct Host {
     else {tracked->value=value;tracked->revision=committed;tracked->known=true;tracked->reference=p.body[2];if(p.body[1]==10){lastCommanderRef[seat]=p.body[2];if(p.flags&128){c.life[seat]=adjusted;c.revision[seat]=committed;}}}
     Packet ack=base(c,17,p.flags);for(unsigned i=0;i<9;++i)ack.body[i]=p.body[i];
     put16(ack.body+3,committed);put16(ack.body+7,uint16_t(previous));c.queue(ack);revision(c);requestSnapshot();return true;
+  }
+  // Anti-entropy. A host that restored an older image (it restarted before saving
+  // its last edits) is behind its peers, which ignore its older revisions. Each
+  // value takes the peer majority (ties: newest revision), unless ours is newer
+  // than every report. If peers disagree, it is re-sent under a fresh revision so
+  // the minority converges too. Never a full snapshot (a Dial restarts its game
+  // screen on that burst mid-game).
+  static bool newer(uint16_t a,uint16_t b){return !b||int16_t(a-b)>0;}
+  bool digest(Client& c,Reconcile& r,const Peer& from,const Packet& p,uint32_t now){
+    const unsigned kind=p.flags&7;if(kind<1||kind>3)return false;
+    const unsigned seat=p.body[0],type=kind==1?254:p.body[1],ref=kind==1?255:p.body[2];
+    const uint16_t rev=le16(p.body+3);const int value=int16_t(le16(p.body+5));
+    if(!rev||seat>=c.seats||value<-999||value>999||(kind==1&&(p.body[1]||p.body[2])))return false;
+    Client::Counter* tracked=nullptr;
+    if(kind!=1){if(kind==3&&(!Client::sharedType(type)||ref!=255))return false;
+      tracked=counter(c,seat,type,ref);if(!tracked||value<0||(Client::toggleType(type)&&value>1))return false;}
+    Reconcile::Report* slot=nullptr;Reconcile::Report* spare=&r.reports[0];
+    for(auto& x:r.reports){
+      if(x.peer==from.id&&x.seat==seat&&x.type==type&&x.ref==ref){slot=&x;break;}
+      if(!x.peer||uint32_t(now-x.at)>uint32_t(now-spare->at))spare=&x;
+    }
+    if(!slot){slot=spare;slot->peer=from.id;slot->seat=seat;slot->type=type;slot->ref=ref;}
+    slot->at=now;slot->revision=rev;slot->value=int16_t(value);
+    // Votes: each peer's latest report on this value within 30 s.
+    int bestValue=value;uint16_t bestRevision=rev,newest=rev;unsigned bestVotes=0,reporting=0;bool agree=true;
+    for(const auto& a:r.reports){
+      if(!a.peer||a.seat!=seat||a.type!=type||a.ref!=ref||uint32_t(now-a.at)>30000||!admitted(a.peer))continue;
+      ++reporting;if(a.value!=value)agree=false;if(newer(a.revision,newest))newest=a.revision;
+      unsigned votes=0;uint16_t top=a.revision;
+      for(const auto& b:r.reports)if(b.peer&&b.seat==seat&&b.type==type&&b.ref==ref&&uint32_t(now-b.at)<=30000&&admitted(b.peer)&&b.value==a.value){++votes;if(newer(b.revision,top))top=b.revision;}
+      if(votes>bestVotes||(votes==bestVotes&&newer(top,bestRevision))){bestVotes=votes;bestValue=a.value;bestRevision=top;}
+    }
+    if(!reporting)return false;
+    const uint16_t ours=kind==1?c.revision[seat]:tracked->revision;const int held=kind==1?c.life[seat]:tracked->value;
+    // Our own value stands only while it is newer than every report.
+    if(bestValue==held||(ours&&int16_t(ours-newest)>0))return false;
+    c.observeRevision(newest);const uint16_t adopted=agree?bestRevision:c.nextRevision();
+    if(kind==1){c.life[seat]=int16_t(bestValue);c.revision[seat]=adopted;c.known[seat]=c.lifeReady[seat]=true;}
+    else {tracked->value=bestValue;tracked->revision=adopted;tracked->known=true;tracked->reference=uint8_t(ref);}
+    if(!agree&&c.count<8){Packet q=base(c,20,kind);q.body[0]=kind==3?0:seat;q.body[1]=kind==1?0:type;q.body[2]=kind==1?0:ref;
+      put16(q.body+3,adopted);put16(q.body+5,uint16_t(bestValue));c.queue(q);}
+    revision(c);return true;
+  }
+  // An exact repeat of a seat's committed life (same revision and value) is not
+  // an edit. A Soul Dial that receives a host commit while its copy of the room
+  // differs starts sending DOMAIN_DIGESTs; after a restore that is how the host
+  // asks its peers for what it missed. Peers with a newer revision ignore it.
+  bool retryLife(Client& c,unsigned seat){
+    if(!running||!c.started||seat>=c.seats||!c.revision[seat]||c.count>=8)return false;
+    Packet p=base(c,17,1);p.body[0]=seat;put16(p.body+3,c.revision[seat]);
+    put16(p.body+5,uint16_t(c.life[seat]));put16(p.body+7,uint16_t(c.life[seat]));return c.queue(p);
+  }
+  // After a restore, a turn the peers saw but this host lost: move forward to
+  // the seat a majority of peers report, once, inside the reconcile window and
+  // before any new pass. Never backwards; crossing seat 0 starts a new round.
+  bool turnView(Client& c,Reconcile& r,const Peer& from,unsigned seat,uint32_t now){
+    if(seat>=c.seats)return false;
+    Reconcile::TurnView* slot=nullptr;for(auto& v:r.turnViews)if(v.peer==from.id){slot=&v;break;}
+    if(!slot)for(auto& v:r.turnViews)if(!v.peer||!admitted(v.peer)){slot=&v;break;}
+    if(!slot)return false;slot->peer=from.id;slot->seat=uint8_t(seat);slot->at=now;
+    if(!r.until||int32_t(now-r.until)>0||!c.started||!c.turnKnown||seat==c.activePlayer)return false;
+    unsigned fresh=0,votes=0;for(const auto& v:r.turnViews)if(v.peer&&admitted(v.peer)&&uint32_t(now-v.at)<=8000){++fresh;votes+=v.seat==seat;}
+    if(votes*2<=fresh)return false;
+    if(seat<c.activePlayer&&turnNumber<4095)++turnNumber;
+    c.activePlayer=seat;c.turnKnown=true;c.turnPending=false;r.until=0;
+    if(c.extraFor(0,0).value){c.extraFor(0,0).value=0;c.extraFor(0,0).revision=c.nextRevision();}
+    turnRevision=c.nextRevision();turnNotifyPending=true;notifyTurn(c,now);revision(c);return true;
   }
   // v5 snapshots finish with F + the folded FNV room checksum. Without this
   // transaction terminator the native guest stays on "Connected to lobby".

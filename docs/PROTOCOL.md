@@ -145,6 +145,19 @@ interop is still being verified. The envelope is unchanged.
   the joiner's recorded caps to include 0x100, otherwise it sends type 14 to
   the joiner with body 7 = 0xf0. A joiner learns stamp/term from the host's
   type 24/25 and sends its caps before type 3. This library sends caps 0x0101.
+- DOMAIN_DIGEST type 18 (joiner, stamped; captured on air 2026-12-25): one
+  frame per value the joiner has touched, flags 0x10 | kind (1 life, 2
+  counter, 3 shared), body 0 seat, 1 type, 2 reference, 3-4 revision, 5-6
+  value, 7-8 room term; context 3-4 holds the high half of the host ID. A
+  joined Dial starts sending these when it receives a host commit while its
+  copy of the room differs, then repeats the set about every 12 s. With it,
+  about every 5 s, it repeats its turn setting (17, flags 0x16): body 0 its
+  active seat, 1 = 1 (enabled), 3-4 a rising revision. `Host` uses both after
+  a restore (`Reconcile`): each value takes the peers' majority (ties to the
+  newest revision) unless the host's own revision is newer than every report,
+  and within 30 s of the restore a peer majority may move a lost turn forward.
+  A restored host nudges its peers by repeating its own seat's life commit
+  unchanged (same revision and value), which is not an edit.
 
 ## Optional DGMH coordinator extension, version 1
 
