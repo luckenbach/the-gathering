@@ -134,12 +134,15 @@ public:
     uint32_t k=coordinator.stateHash(state);k=k*31u+coordinator.turnNumber;k=k*31u+state.activePlayer;
     k=k*31u+state.started;k=k*31u+state.turnEnabled;k=k*31u+state.domainClock;return k?k:1;
   }
-  bool restoreHost(const HostImage& in,uint32_t now){
+  // snapshot=false: peers keep their copy and no full state burst is pushed
+  // (a native Soul Dial re-ran its game-start screen on that burst mid-game).
+  bool restoreHost(const HostImage& in,uint32_t now,bool snapshot=true){
     if(active()||in.magic!=HostImageMagic||in.size!=sizeof(HostImage)||in.device!=id_||!in.coordinator.running)return false;
     if(int32_t(now-in.savedAt)<0)return false; // the caller's clock must continue the saved timeline
     state=in.state;coordinator=in.coordinator;lease=in.lease;damage={};
     for(unsigned i=0;i<16;++i)name_[i]=in.name[i];name_[15]=0;for(unsigned i=0;i<28;++i)deck_[i]=in.deck[i];deck_[27]=0;
-    state.count=state.head=state.tail=0;coordinator.requestSnapshot();resetNames();return true;
+    state.count=state.head=state.tail=0;coordinator.snapshot=false;coordinator.snapshotAgain=false;coordinator.cursor=0;
+    if(snapshot)coordinator.requestSnapshot();namePart_=labelParts();return true;
   }
   // Best-effort intentional departure. Call before shutting down the radio.
   // Persistence policy is the application's responsibility (see integration).
