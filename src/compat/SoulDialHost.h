@@ -46,7 +46,7 @@ struct Host {
     put16(c.context,uint16_t(entropy)?uint16_t(entropy):1);c.context[2]=1;put16(c.context+3,1);serial=uint16_t(entropy^id);
     for(unsigned i=0;i<seats;++i){c.life[i]=life;c.known[i]=c.lifeReady[i]=true;lastCommanderRef[i]=i;
       c.seedCounter(i,0,255,0);c.seedCounter(i,10,i,0);
-      for(unsigned n=0;n<Client::ExtraCount;++n)c.seedCounter(i,Client::extraType(n),255,0);
+      for(unsigned n=0;n<Client::CoreExtras;++n)c.seedCounter(i,Client::extraType(n),255,0);
       for(unsigned source=0;source<seats;++source){incoming[i][source].known=true;incoming[i][source].reference=source;c.seedCounter(i,10,source+6,0);}
       names[i][0]='S';names[i][1]='e';names[i][2]='a';names[i][3]='t';names[i][4]=' ';names[i][5]='1'+i;nameLength[i]=6;
     }
@@ -184,12 +184,13 @@ struct Host {
     const int previous=type==254?c.life[seat]:tracked->value,next=previous+delta;
     const int life=type==10&&coupled?c.life[seat]-delta:type==254?next:c.life[seat];
     if(next<(type==254?-999:0)||next>999||life<-999||life>999)return false;
-    const uint16_t rev=c.nextRevision();Packet p=base(c,17,type==254?1:type==10&&coupled?130:type==20?3:2);
+    if(type!=254&&Client::toggleType(type)&&next>1)return false;
+    const uint16_t rev=c.nextRevision();Packet p=base(c,17,type==254?1:type==10&&coupled?130:Client::sharedType(type)?3:2);
     p.body[0]=seat;p.body[1]=type==254?0:type;p.body[2]=type==254?0:ref;
     put16(p.body+3,rev);put16(p.body+5,uint16_t(next));put16(p.body+7,uint16_t(previous));
     if(!c.queue(p))return false;
     if(type==254){c.life[seat]=next;c.revision[seat]=rev;}
-    else {tracked->value=next;tracked->revision=rev;if(type==10){lastCommanderRef[seat]=ref;c.life[seat]=life;c.revision[seat]=rev;}}
+    else {tracked->value=next;tracked->revision=rev;tracked->known=true;if(type==10){lastCommanderRef[seat]=ref;c.life[seat]=life;c.revision[seat]=rev;}}
     revision(c);requestSnapshot();return true;
   }
   bool receive(Client& c,const Packet& p,uint32_t now){
@@ -283,11 +284,11 @@ struct Host {
       turnNotifyPending=true;notifyTurn(c,now);revision(c);requestSnapshot();return true;
     }
     if(c.count>=8)return false;
-    if(kind==3&&(p.body[1]!=20||p.body[2]!=255))return false;
+    if(kind==3&&(!Client::sharedType(p.body[1])||p.body[2]!=255))return false;
     int value=int16_t(le16(p.body+5));if(value<-999||value>999)return false;
     Client::Counter* tracked=nullptr;
     if(kind==1){if(p.body[1]||p.body[2]||!ownedMask(c,p.senderId))return false;
-    }else if(kind==2||kind==3){tracked=counter(c,seat,p.body[1],p.body[2]);if(!tracked||value<0||
+    }else if(kind==2||kind==3){tracked=counter(c,seat,p.body[1],p.body[2]);if(!tracked||value<0||(Client::toggleType(p.body[1])&&value>1)||
       !ownedMask(c,p.senderId))return false;
     }else return false;
     const uint16_t storedRevision=kind==1?c.revision[seat]:tracked->revision;
@@ -324,11 +325,16 @@ struct Host {
     for(unsigned seat=0;seat<c.seats;++seat){
       hashNumber(hash,uint16_t(c.life[seat]),2);hashNumber(hash,0,4);hashByte(hash,c.commanderCount[seat]);hashNumber(hash,c.owner[seat],4);
       if(c.owner[seat]){hashText(hash,names[seat],15);hashText(hash,decks[seat],27);}
-      const unsigned total=c.started?10+2*c.seats:0;hashByte(hash,total);uint32_t sum=0;
-      for(unsigned i=0;i<total;++i){const unsigned type=i==0?0:i==1?1:i==2?2:i==3?20:i<10?i+7:10,ref=type==10?(i-10<c.seats?i-10:i-10-c.seats+6):255;
-        const auto* found=counter(c,seat,type,ref);uint32_t counterHash=0x811c9dc5u;
+      // The native seat list: the core set once started, then every optional
+      // counter someone added. Entries are summed, so order does not matter.
+      const unsigned core=c.started?10+2*c.seats:0;unsigned total=core;
+      if(c.started)for(unsigned n=Client::CoreExtras;n<Client::ExtraCount;++n)total+=c.extraFor(seat,n).known;
+      hashByte(hash,total);uint32_t sum=0;
+      for(unsigned i=0;i<core+Client::ExtraCount-Client::CoreExtras;++i){
+        const unsigned type=i>=core?Client::extraType(Client::CoreExtras+i-core):i==0?0:i==1?1:i==2?2:i==3?20:i<10?i+7:10,ref=type==10?(i-10<c.seats?i-10:i-10-c.seats+6):255;
+        const auto* found=counter(c,seat,type,ref);if(i>=core&&(!c.started||!found->known))continue;uint32_t counterHash=0x811c9dc5u;
         hashByte(counterHash,type);hashByte(counterHash,ref);hashNumber(counterHash,uint16_t(found->value),2);
-        hashByte(counterHash,found->value?1:0);hashByte(counterHash,type==20?5:1);sum+=counterHash;
+        hashByte(counterHash,found->value?1:0);hashByte(counterHash,Client::typeMode(type));sum+=counterHash;
       }hashNumber(hash,sum,4);
     }const uint16_t folded=uint16_t(hash)^uint16_t(hash>>16);return folded?folded:1;
   }
@@ -338,7 +344,8 @@ struct Host {
   // duplicate read-only resync requests cannot endlessly postpone completion.
   bool emitSnapshot(Client& c,uint32_t now){
     if(!snapshot||c.count>=4)return false;
-    const unsigned perSeat=c.started?35+4*c.seats:15;
+    constexpr unsigned optional=Client::ExtraCount-Client::CoreExtras;
+    const unsigned perSeat=c.started?35+4*c.seats+2*optional:15;
     const unsigned tail=7+c.seats*perSeat,end=tail+5;Packet p{};const unsigned at=cursor;
     if(at==0)p=roomEvent(c,4);
     else if(at==1)p=roomEvent(c,5);
@@ -362,11 +369,13 @@ struct Host {
         p=base(c,13,uint8_t((deck?2:1)|(part<<4)));p.body[0]=seat;p.body[1]=deck?deckLength[seat]:nameLength[seat];
         for(unsigned i=0;i<5&&part*5+i<p.body[1];++i)p.body[2+i]=deck?decks[seat][part*5+i]:names[seat][part*5+i];
       }else {
-        const unsigned which=(item-15)/2;const bool legacy=((item-15)%2)==0;
-        const unsigned type=which==0?0:which==1?1:which==2?2:which==3?20:which<10?which+7:10,ref=type==10?(which-10<c.seats?which-10:which-10-c.seats+6):255;
+        const unsigned which=(item-15)/2,core=10+2*c.seats;const bool legacy=((item-15)%2)==0;
+        const unsigned type=which>=core?Client::extraType(Client::CoreExtras+which-core):which==0?0:which==1?1:which==2?2:which==3?20:which<10?which+7:10,ref=type==10?(which-10<c.seats?which-10:which-10-c.seats+6):255;
         const auto* found=counter(c,seat,type,ref);
+        // Optional counters nobody added are absent, not zero; shared ones go once.
+        if(which>=core&&(!found->known||(Client::sharedType(type)&&seat))){++cursor;return emitSnapshot(c,now);}
         if(legacy){p=base(c,10,found->value?32:0);p.body[2]=ref;p.body[3]=type;p.body[4]=seat;put16(p.body+5,uint16_t(found->value));}
-        else {p=base(c,20,type==20?3:2);p.body[0]=type==20?0:seat;p.body[1]=type;p.body[2]=ref;put16(p.body+3,found->revision);put16(p.body+5,uint16_t(found->value));}
+        else {p=base(c,20,Client::sharedType(type)?3:2);p.body[0]=Client::sharedType(type)?0:seat;p.body[1]=type;p.body[2]=ref;put16(p.body+3,found->revision);put16(p.body+5,uint16_t(found->value));}
       }
     }
     if(!c.queue(p))return false;if(++cursor>=end){snapshot=false;cursor=0;}return true;
