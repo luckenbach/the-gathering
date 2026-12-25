@@ -18,6 +18,7 @@ jobs:
       # The install script with a fixed version needs no GitHub API token, so the
       # job also runs on Gitea/act runners (setup-arduino-cli sends their token to GitHub).
       - run: |
+          mkdir -p "$HOME/.local/bin"
           curl -fsSL https://raw.githubusercontent.com/arduino/arduino-cli/v1.6.1/install.sh | BINDIR="$HOME/.local/bin" sh -s 1.6.1
           echo "$HOME/.local/bin" >> "$GITHUB_PATH"
       - run: arduino-cli core update-index --additional-urls https://espressif.github.io/arduino-esp32/package_esp32_index.json
