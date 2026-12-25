@@ -6,7 +6,9 @@
 // Host succession is composed by Session using the separate Lease extension.
 namespace SoulDialProtocol {
 struct Host {
-  struct Peer {uint32_t id=0,seen=0,lastSync=0,lastPass=0;bool passed=false;uint16_t lastPassRevision=0;uint8_t recoveryCursor=255;};
+  // caps: last PEER_CAPS word. Native Soul Dial peers advertise bits beyond
+  // LibraryCaps (e.g. 0x01bf); they may own several seats ("quick add").
+  struct Peer {uint32_t id=0,seen=0,lastSync=0,lastPass=0;bool passed=false;uint16_t lastPassRevision=0,caps=0;uint8_t recoveryCursor=255;};
   uint32_t coordinatorId=0;
   uint32_t wireId(const Client& c)const{return coordinatorId?coordinatorId:c.id;}
   Peer peers[3]{};
@@ -208,6 +210,7 @@ struct Host {
     // Fixed-stamp message families must match this game before renewing a peer.
     if(p.type<=30&&((0x7f1fbd60u>>p.type)&1)&&p.sequence!=c.stamp)return false;
     who->seen=now;
+    if(p.type==24&&p.flags==1){who->caps=le16(p.body+5);return true;}
     if(p.type==1||p.type==24)return true;
     if(p.type==12&&p.flags==8){if(p.body[0]>=c.seats||(p.body[1]!=1&&p.body[1]!=2)||!ownedMask(c,p.senderId))return false;for(unsigned i=2;i<9;++i)if(p.body[i])return false;return setPartner(c,p.body[0],p.body[1]==2);}
     if(p.type==8){ // An explicit client departure frees a lobby seat only.
@@ -216,7 +219,10 @@ struct Host {
     }
     if(p.type==12&&p.flags==1){
       const unsigned seat=p.body[0];if(c.started||seat>=c.seats||seat==0||(c.owner[seat]&&c.owner[seat]!=p.senderId))return false;
-      for(unsigned i=1;i<c.seats;++i)if(c.owner[i]==p.senderId)c.owner[i]=0;
+      // A native Soul Dial "quick add" claims another seat for a local player
+      // and keeps its own (one device, several seats); a Didget/library peer's
+      // second claim in the lobby is a seat move. Leaving frees all its seats.
+      if(!(who->caps&~LibraryCaps))for(unsigned i=1;i<c.seats;++i)if(c.owner[i]==p.senderId)c.owner[i]=0;
       c.owner[seat]=p.senderId;revision(c);requestSnapshot();return true;
     }
     if(p.type==13&&((p.flags&15)==1||(p.flags&15)==2)){

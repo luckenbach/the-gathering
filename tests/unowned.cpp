@@ -41,5 +41,12 @@ extern "C" int run(){
  CHECK(b.pass(now));pump(2000);CHECK(c.state.canPass());
  CHECK(c.pass(now));pump(2000);CHECK(a.state.activePlayer==3&&b.state.canPass()&&c.state.canPass());
  CHECK(b.pass(now));pump(2000);CHECK(a.state.activePlayer==0&&b.state.activePlayer==0&&a.state.canPass());
+ // Override: a peer passes for another device's seat; the coordinator for anyone.
+ CHECK(a.pass(now));pump(2000);CHECK(b.state.activePlayer==1);
+ CHECK(!c.state.canPass()&&c.passAny(now));pump(3000);CHECK(a.state.activePlayer==2&&b.state.activePlayer==2&&c.state.activePlayer==2);
+ CHECK(c.pass(now));pump(2000);CHECK(a.state.activePlayer==3);
+ CHECK(a.passAny(now));pump(2000);CHECK(b.state.activePlayer==0&&c.state.activePlayer==0);
+ CHECK(a.passAny(now));pump(2000);CHECK(b.state.activePlayer==1&&!a.state.canPass());
+ CHECK(a.passAny(now));pump(2000);CHECK(c.state.activePlayer==2);
  return 0;
 }

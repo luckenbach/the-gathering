@@ -75,6 +75,11 @@ public:
     if(coordinator.running)return uint32_t(now-coordinator.startedAt);
     return state.elapsedAt?state.elapsedMs+uint32_t(now-state.elapsedAt):0;
   }
+  // Pass on behalf of whoever holds the turn (override). Coordinator: advance.
+  bool passAny(uint32_t now){
+    if(coordinator.running)return state.selected>=0&&state.turnKnown&&coordinator.pass(state,now);
+    return state.canPass()?pass(now):state.passOverride(now);
+  }
   bool pass(uint32_t now){return state.canPass()&&(coordinator.running?coordinator.pass(state,now):state.passTurn(now));}
   bool setTurnTracking(bool enabled,uint32_t now){return state.selected>=0&&(coordinator.running
     ?coordinator.setTurnPassing(state,enabled,state.selected,now):state.setTurnPassing(enabled,now));}
